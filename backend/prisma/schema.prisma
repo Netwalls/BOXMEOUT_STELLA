@@ -3,6 +3,10 @@
 
 generator client {
   provider        = "prisma-client-js"
+  // B-198 (#1751): exposes client.$metrics.json(), used by db.ts to report
+  // connection pool saturation (open/busy/idle/queued counts only — no
+  // query text or bound parameters) without logging query data.
+  previewFeatures = ["metrics"]
 }
 
 datasource db {
