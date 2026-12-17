@@ -32,6 +32,10 @@ pub const CLAIM_WINDOW_SEC: u64 = 30 * 24 * 60 * 60;
 /// dispute flow (C-83).
 pub const MAX_DISPUTE_REASON_LEN: u32 = 512;
 
+/// Maximum number of bet IDs accepted in a single `get_bets_batch` call
+/// (C-170). Keeps the read's cost bounded regardless of caller input size.
+pub const MAX_BATCH_SIZE: u32 = 50;
+
 #[contracttype]
 pub enum DataKey {
     MarketInfo,
@@ -1360,7 +1364,40 @@ impl MarketContract {
             .expect("market not initialized");
         (market.pool_a, market.pool_b, market.total_pool)
     }
-}
+
+    /// Returns a bounded page of bets for the given `bet_ids` (C-170).
+    ///
+    /// Read-only — does not modify state. Intended for wallet/indexer clients
+    /// that already know a set of bet IDs and want to resolve them in a
+    /// single call instead of one RPC request per ID.
+    ///
+    /// Output preserves the input order (including duplicates), with
+    /// `None` standing in for any ID that has no recorded bet.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The Soroban execution environment.
+    /// * `bet_ids` - Bet identifiers to resolve, capped at [`MAX_BATCH_SIZE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `ContractError::BatchTooLarge` if `bet_ids.len()` exceeds
+    /// `MAX_BATCH_SIZE`.
+    pub fn get_bets_batch(
+        env: Env,
+        bet_ids: Vec<Bytes>,
+    ) -> Result<Vec<Option<Bet>>, ContractError> {
+        if bet_ids.len() > MAX_BATCH_SIZE {
+            return Err(ContractError::BatchTooLarge);
+        }
+        let mut out = Vec::new(&env);
+        for id in bet_ids.iter() {
+            let bet: Option<Bet> = env.storage().persistent().get(&DataKey::Bet(id));
+            out.push_back(bet);
+        }
+        Ok(out)
+    }
+
 
 // ─── TESTS ────────────────────────────────────────────────────────────────────
 
