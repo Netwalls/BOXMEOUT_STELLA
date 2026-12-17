@@ -423,6 +423,54 @@ impl MarketFactory {
         (page, high_water_mark)
     }
 
+    /// Returns a bounded, paginated view of markets whose `end_time`
+    /// (scheduled completion) falls at or before `cutoff`, ordered by
+    /// creation order (C-163).
+    ///
+    /// `offset`/`limit` walk the underlying creation-order index exactly
+    /// like `list_active_markets`; `limit` is capped at `MAX_PAGE_SIZE`.
+    /// This is a read-only scan — no new storage keys are introduced, so
+    /// markets are not re-sorted by `end_time`, only filtered against it.
+    pub fn list_markets_by_scheduled_time(
+        env: Env,
+        cutoff: u64,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<MarketInfo> {
+        let total: u64 = env.storage().persistent().get(&MARKET_COUNT_KEY).unwrap_or(0);
+        let offset_u64 = offset as u64;
+        let capped_limit = if limit > MAX_PAGE_SIZE { MAX_PAGE_SIZE } else { limit };
+
+        let mut result: Vec<MarketInfo> = Vec::new(&env);
+        let mut count = 0u32;
+
+        for i in offset_u64..total {
+            if count >= capped_limit {
+                break;
+            }
+
+            let (idx_prefix, idx_suffix) = market_by_index_key(i);
+            if let Some(market_id) = env
+                .storage()
+                .persistent()
+                .get::<(_, _), Bytes>(&(idx_prefix, idx_suffix))
+            {
+                let (key_prefix, key_suffix) = market_key(&market_id);
+                if let Some(info) = env
+                    .storage()
+                    .persistent()
+                    .get::<(_, _), MarketInfo>(&(key_prefix, key_suffix))
+                {
+                    if info.end_time <= cutoff {
+                        result.push_back(info);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        result
+    }
+
     /// Step 1 of a two-step admin transfer: records `new_admin` as the
     /// pending admin. Admin rights do not move until `new_admin` calls
     /// `accept_admin`, so a mistyped address cannot brick admin functions.
