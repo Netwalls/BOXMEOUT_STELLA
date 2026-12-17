@@ -1910,4 +1910,42 @@ mod tests {
         assert_eq!(forward, shuffled);
     }
 
+    // ─── C-178: worked settlement reconciliation example ──────────────────────
+
+    /// Worked example tying together the real settlement formula used by
+    /// `claim_winnings` / `claim_all` (`shared::payout::settle`) with a
+    /// concrete market: a 2% protocol fee, three bettors on FighterA
+    /// (winning side) and one bettor on FighterB.
+    ///
+    /// Stakes: 500 + 777 + 1_111 = 2_388 on FighterA (winning_pool),
+    ///         300 on FighterB.
+    /// total_pool = 2_388 + 300 = 2_688.
+    /// fee = floor(2_688 * 200 / 10_000) = 53.
+    /// net_pool = 2_688 - 53 = 2_635.
+    /// payout(500)   = floor(500   * 2_635 / 2_388) = 551
+    /// payout(777)   = floor(777   * 2_635 / 2_388) = 857
+    /// payout(1_111) = floor(1_111 * 2_635 / 2_388) = 1_225
+    /// Sum of payouts (551 + 857 + 1_225 = 2_633) is <= net_pool; the 2
+    /// stroop difference is rounding dust recoverable via `sweep_dust`.
+    #[test]
+    fn test_settlement_reconciliation_example_matches_shared_payout_formula() {
+        let total_pool: i128 = 2_688;
+        let winning_pool: i128 = 2_388;
+        let fee_bp: u32 = 200;
+        let stakes = [500_i128, 777_i128, 1_111_i128];
+
+        let net = shared::payout::net_pool(total_pool, fee_bp);
+        assert_eq!(net, 2_635);
+
+        let payouts: std::vec::Vec<i128> = stakes
+            .iter()
+            .map(|&s| shared::payout::pro_rata_payout(s, net, winning_pool))
+            .collect();
+        assert_eq!(payouts, std::vec![551, 857, 1_225]);
+
+        let total_paid: i128 = payouts.iter().sum();
+        let dust = net - total_paid;
+        assert_eq!(dust, 2);
+        assert!(total_paid <= net, "settlement must never pay out more than net_pool");
+    }
 }
