@@ -5,7 +5,10 @@
 //! ============================================================
 use soroban_sdk::{contract, contractimpl, xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol, Vec};
 
+mod types;
+
 use shared::{errors::ContractError, events, types::{MarketInfo, ProtocolConfig}};
+use types::WasmHashChange;
 
 // Storage keys for persistent state
 const ADMIN: &str = "ADMIN";
@@ -19,10 +22,21 @@ const CONFIG_KEY: &str = "CONFIG";
 // Format: ("MARKET_BY_IDX", index) -> market_id
 const PENDING_ADMIN: &str = "PENDING_ADMIN";
 const ORACLE_WHITELIST: &str = "ORACLE_WL";
+// Format: ("MARKET_WASM", market_id) -> BytesN<32>  (C-166: wasm hash at deploy time)
+const WASM_HASH_HISTORY: &str = "WASM_HASH_HIST";
+
+/// Maximum number of wasm hash changes retained by `get_wasm_hash_history`
+/// (C-165). Oldest entries are dropped once this is exceeded, keeping the
+/// history read bounded regardless of how many upgrades have occurred.
+const MAX_WASM_HASH_HISTORY: u32 = 50;
 
 // Helper functions for per-market keys (#1191)
 fn market_key(market_id: &Bytes) -> (&'static str, Bytes) {
     ("MARKET", market_id.clone())
+}
+
+fn market_wasm_key(market_id: &Bytes) -> (&'static str, Bytes) {
+    ("MARKET_WASM", market_id.clone())
 }
 
 fn market_by_index_key(index: u64) -> (&'static str, u64) {
@@ -277,6 +291,15 @@ impl MarketFactory {
             .persistent()
             .set(&(key_prefix, key_suffix), &info.clone());
 
+        // C-166: Record the wasm hash this market was actually deployed
+        // with, alongside the registration record. The factory's wasm hash
+        // can change after this market exists (`upgrade_market_wasm`), so
+        // this per-market record stays fixed at the creation-time value.
+        let (wasm_key_prefix, wasm_key_suffix) = market_wasm_key(&market_id);
+        env.storage()
+            .persistent()
+            .set(&(wasm_key_prefix, wasm_key_suffix), &wasm_hash);
+
         // #1191: Store market_id by index for pagination
         let (idx_prefix, idx_suffix) = market_by_index_key(count);
         env.storage()
@@ -299,6 +322,23 @@ impl MarketFactory {
         env.storage()
             .persistent()
             .get(&(key_prefix, key_suffix))
+    }
+
+    /// Returns the Market wasm hash that `market_id` was deployed with at
+    /// creation time (C-166).
+    ///
+    /// This is additive and independent of `get_market_wasm_hash`, which
+    /// reflects the factory's *current* wasm hash for *new* deployments and
+    /// can change via `upgrade_market_wasm` after this market was created.
+    ///
+    /// Returns `None` if `market_id` does not exist, or if it was created
+    /// before this per-market record was introduced (a legacy entry with no
+    /// recorded deploy-time hash).
+    pub fn get_market_wasm_hash_at_creation(env: Env, market_id: Bytes) -> Option<BytesN<32>> {
+        let (wasm_key_prefix, wasm_key_suffix) = market_wasm_key(&market_id);
+        env.storage()
+            .persistent()
+            .get(&(wasm_key_prefix, wasm_key_suffix))
     }
 
     /// Returns a bounded, stably-ordered (creation order) page of all markets
