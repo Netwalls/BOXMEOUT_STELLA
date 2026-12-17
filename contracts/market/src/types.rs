@@ -111,6 +111,37 @@ pub struct OracleQuorum {
     pub threshold: u32,
 }
 
+/// Compact view of the effective rules governing a market (C-169).
+///
+/// Lets a client render participant-facing instructions (token, deadlines,
+/// fee) without decoding the full [`Market`] struct.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarketRules {
+    /// Token contract used for stakes.
+    pub bet_token: Address,
+    /// Time after which no new bets are accepted (unix seconds).
+    pub betting_ends_at: u64,
+    /// Scheduled fight start time (unix seconds).
+    pub scheduled_at: u64,
+    /// Length of the dispute window, in seconds.
+    pub dispute_window_sec: u64,
+    /// Protocol fee in basis points.
+    pub protocol_fee_bp: u32,
+}
+
+impl From<&Market> for MarketRules {
+    fn from(market: &Market) -> Self {
+        MarketRules {
+            bet_token: market.bet_token.clone(),
+            betting_ends_at: market.betting_ends_at,
+            scheduled_at: market.scheduled_at,
+            dispute_window_sec: market.dispute_window_sec,
+            protocol_fee_bp: market.protocol_fee_bp,
+        }
+    }
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketResolved {

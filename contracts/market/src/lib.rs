@@ -6,7 +6,10 @@ use shared::{events, errors::ContractError, market_id_to_u64};
 use soroban_sdk::{
     contract, contractimpl, contracttype, Address, Bytes, Env, IntoVal, String, Symbol, Vec,
 };
-use types::{Bet, BetSide, Fighter, Market, MarketStatus, Outcome, ProtocolConfig, SettledOutcome};
+use types::{
+    Bet, BetSide, Fighter, Market, MarketRules, MarketStatus, Outcome, ProtocolConfig,
+    SettledOutcome,
+};
 
 // ─── STORAGE KEYS ─────────────────────────────────────────────────────────────
 // DataKey::MarketInfo     -> Market
@@ -1398,6 +1401,20 @@ impl MarketContract {
         Ok(out)
     }
 
+    /// Returns the compact set of effective rules governing this market (C-169).
+    ///
+    /// Read-only — does not modify state. Lets a client render
+    /// participant-facing instructions (bet token, deadlines, fee) without
+    /// decoding the full [`Market`] struct.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the market has not been initialized.
+    pub fn get_market_rules(env: Env) -> MarketRules {
+        let market = Self::read_market(&env);
+        MarketRules::from(&market)
+    }
+}
 
 // ─── TESTS ────────────────────────────────────────────────────────────────────
 
