@@ -141,3 +141,48 @@ jobs:
         run: |
           echo "::error::ABI specs are out of date. Regenerate contracts/abi/ and commit the changes."
           exit 1
+
+  offline-artifact-verification:
+    name: Verify released artifacts offline
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify local fixture artifact set
+        run: |
+          set -euo pipefail
+          fixtures="contracts/tests/fixtures/artifacts"
+          checksums="$fixtures/SHA256SUMS"
+
+          if [ ! -f "$checksums" ]; then
+            echo "::error::Missing checksum manifest at $checksums"
+            exit 1
+          fi
+
+          echo "==> Case 1: valid artifact set"
+          (cd "$fixtures" && sha256sum --check --strict SHA256SUMS)
+
+          echo "==> Case 2: missing artifact must fail"
+          tmp="$(mktemp -d)"
+          cp -r "$fixtures/." "$tmp/"
+          first_artifact="$(awk 'NR==1 {print $2}' "$checksums")"
+          rm -f "$tmp/$first_artifact"
+          if (cd "$tmp" && sha256sum --check --strict SHA256SUMS >/dev/null 2>&1); then
+            echo "::error::Verification unexpectedly passed with missing artifact: $first_artifact"
+            exit 1
+          fi
+          echo "Missing artifact correctly detected: $first_artifact"
+
+          echo "==> Case 3: modified artifact must fail"
+          tmp2="$(mktemp -d)"
+          cp -r "$fixtures/." "$tmp2/"
+          printf 'tampered' >> "$tmp2/$first_artifact"
+          if (cd "$tmp2" && sha256sum --check --strict SHA256SUMS >/dev/null 2>&1); then
+            echo "::error::Verification unexpectedly passed with modified artifact: $first_artifact"
+            exit 1
+          fi
+          echo "Modified artifact correctly detected: $first_artifact"
+
+          rm -rf "$tmp" "$tmp2"
+          echo "Offline artifact verification checks passed."

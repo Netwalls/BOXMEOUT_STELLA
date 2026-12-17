@@ -69,6 +69,58 @@ The hash from step 3 must match the entry in the release's `SHA256SUMS` file,
 and the hash from step 4 must match the same value. If they differ, the deployed
 contract was not built from that commit.
 
+### Offline verification of released artifacts
+
+Operators who have already downloaded a release do not need to rebuild anything
+or run a deployment to check integrity. Every release ships the optimised
+`.wasm` files together with a `SHA256SUMS` file listing the expected digest of
+each artifact. Verification is a purely local, offline operation.
+
+**Expected artifact set.** A release contains one optimised wasm per contract
+(`market.wasm`, `market_factory.wasm`, `treasury.wasm`) plus `SHA256SUMS`. The
+`SHA256SUMS` file has one line per wasm in standard `sha256sum` format:
+
+```
+<sha256>  market.wasm
+<sha256>  market_factory.wasm
+<sha256>  treasury.wasm
+```
+
+**Verify a downloaded release.** Put the wasm files and `SHA256SUMS` in the same
+directory and run the check from that directory:
+
+```bash
+# Valid case: every artifact matches its checksum (exit code 0)
+sha256sum --check --strict SHA256SUMS
+
+# Missing case: a wasm file was not downloaded (non-zero exit, "No such file")
+sha256sum --check --strict SHA256SUMS
+
+# Modified case: a wasm file was tampered with or corrupted (non-zero exit,
+# "FAILED" for the affected entry)
+sha256sum --check --strict SHA256SUMS
+```
+
+`--strict` makes `sha256sum` fail on malformed lines as well as mismatches, so a
+non-zero exit code means the artifact set must not be trusted. Re-download the
+affected files from the release and re-run the check.
+
+**Repeatable check.** The same verification is automated in CI by
+`.github/workflows/contracts-ci.yml`, which runs a dedicated artifact
+verification job against local fixtures covering the valid, missing and modified
+cases. Run it locally before publishing a release:
+
+```bash
+# From the repository root, after building the optimised wasm artifacts
+cd contracts
+sha256sum target/wasm32-unknown-unknown/release/*.wasm > SHA256SUMS
+sha256sum --check --strict SHA256SUMS
+```
+
+The CI job fails if any of the three cases does not behave as expected, so a
+green run confirms both the checksum file format and the verification procedure
+documented above.
+
 ## Contracts
 
 ### Treasury

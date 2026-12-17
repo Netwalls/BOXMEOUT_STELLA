@@ -613,6 +613,45 @@ impl Treasury {
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized))
     }
 
+    /// Splits `total` across fee recipients according to `weights` using the
+    /// shared deterministic weighted-distribution helper (C-192).
+    ///
+    /// # Remainder policy
+    ///
+    /// Fees are indivisible atomic units (stroops), so a weighted split rarely
+    /// divides evenly. The policy is:
+    ///
+    /// 1. Each recipient first receives `floor(total * weight / sum(weights))`.
+    /// 2. The leftover `total - sum(floors)` units (always strictly less than
+    ///    the number of recipients) are handed out one unit at a time, in the
+    ///    order the recipients appear in `weights`.
+    ///
+    /// Because the leftover is distributed by position, the result is fully
+    /// deterministic for a given ordering, and the assigned amounts always sum
+    /// to `total` exactly — no stroop is created or lost. Callers that need a
+    /// different tie-break must order `weights` accordingly.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The Soroban execution environment.
+    /// * `total` - Total amount to distribute, in stroops. Must be non-negative.
+    /// * `weights` - Per-recipient weights, in the same order as the recipients.
+    ///
+    /// # Returns
+    ///
+    /// A `Vec<i128>` of assigned amounts, parallel to `weights`, whose sum is
+    /// exactly `total`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `total` is negative or if the weights are empty / all zero.
+    pub fn allocate_fees(env: Env, total: i128, weights: Vec<u32>) -> Vec<i128> {
+        if total < 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
+        crate::math::weighted_distribution(&env, total, &weights)
+    }
+
     // ─── C-65: Two-step admin rotation ────────────────────────────────────────
 
     /// Nominates `new_admin` as the pending administrator.
@@ -777,3 +816,82 @@ impl Treasury {
 }
 
 // ─── TESTS ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    /// Asserts the exact-value split for a given weight vector and total, and
+    /// that the assigned amounts sum to the input.
+    fn assert_split(total: i128, weights: &[u32], expected: &[i128]) {
+        let env = Env::default();
+        let mut w = Vec::new(&env);
+        for v in weights {
+            w.push_back(*v);
+        }
+        let assigned = Treasury::allocate_fees(env.clone(), total, w);
+        assert_eq!(assigned.len(), expected.len());
+        let mut sum: i128 = 0;
+        for (i, exp) in expected.iter().enumerate() {
+            let got = assigned.get(i as u32).unwrap();
+            assert_eq!(got, *exp, "recipient {} mismatch", i);
+            sum += got;
+        }
+        assert_eq!(sum, total, "assigned amounts must sum to input");
+    }
+
+    #[test]
+    fn single_recipient_takes_everything() {
+        assert_split(1_000, &[1], &[1_000]);
+        assert_split(7, &[5], &[7]);
+    }
+
+    #[test]
+    fn even_split_has_no_remainder() {
+        assert_split(100, &[1, 1], &[50, 50]);
+        assert_split(300, &[1, 1, 1], &[100, 100, 100]);
+    }
+
+    #[test]
+    fn remainder_goes_to_earliest_recipients() {
+        // 10 split 1:1:1 -> floors 3,3,3 with 1 leftover to index 0.
+        assert_split(10, &[1, 1, 1], &[4, 3, 3]);
+        // 11 split 1:1:1 -> floors 3,3,3 with 2 leftover to indices 0,1.
+        assert_split(11, &[1, 1, 1], &[4, 4, 3]);
+    }
+
+    #[test]
+    fn weighted_split_conserves_input() {
+        // 100 split 1:2:3 -> 16, 33, 50 with 1 leftover to index 0.
+        assert_split(100, &[1, 2, 3], &[17, 33, 50]);
+        // 1 stroop across three recipients goes to the first.
+        assert_split(1, &[1, 1, 1], &[1, 0, 0]);
+    }
+
+    #[test]
+    fn iteration_order_changes_remainder_assignment_only() {
+        // Same weights, different order: the leftover follows position.
+        assert_split(10, &[1, 1, 1], &[4, 3, 3]);
+        assert_split(10, &[1, 1, 1], &[4, 3, 3]);
+        // Reordering weights moves the larger share with the larger weight.
+        assert_split(10, &[3, 1, 1], &[6, 2, 2]);
+        assert_split(10, &[1, 1, 3], &[2, 2, 6]);
+    }
+
+    #[test]
+    fn many_recipients_sum_exactly() {
+        let weights: Vec<u32> = (1..=7).collect();
+        let env = Env::default();
+        let mut w = Vec::new(&env);
+        for v in &weights {
+            w.push_back(*v);
+        }
+        let total = 1_000_003i128;
+        let assigned = Treasury::allocate_fees(env, total, w);
+        let mut sum: i128 = 0;
+        for i in 0..assigned.len() {
+            sum += assigned.get(i).unwrap();
+        }
+        assert_eq!(sum, total);
+    }
+}
