@@ -1875,4 +1875,39 @@ mod tests {
         assert_eq!(individual_total, batch_total);
     }
 
+    // ─── C-176: claim order never changes payout amounts ──────────────────────
+
+    #[test]
+    fn test_payouts_are_identical_regardless_of_claim_order() {
+        fn build_claimed_payouts(order: [usize; 3]) -> std::vec::Vec<i128> {
+            let ctx = setup();
+            let bettors: std::vec::Vec<Address> = (0..3).map(|_| Address::generate(&ctx.env)).collect();
+            let stakes = [500_i128, 777_i128, 1_111_i128];
+            let bet_ids: std::vec::Vec<Bytes> = bettors
+                .iter()
+                .zip(stakes.iter())
+                .map(|(b, s)| ctx.client.place_bet(b, &BetSide::FighterA, s))
+                .collect();
+            ctx.client.place_bet(&Address::generate(&ctx.env), &BetSide::FighterB, &300);
+
+            set_time(&ctx.env, BETTING_ENDS_AT);
+            ctx.client.lock_market(&ctx.oracle);
+            set_time(&ctx.env, SCHEDULED_AT);
+            ctx.client.resolve_market(&ctx.oracle, &Outcome::FighterA);
+
+            let mut payouts = std::vec![0i128; 3];
+            for &i in order.iter() {
+                payouts[i] = ctx.client.claim_winnings(&bettors[i], &bet_ids[i]);
+            }
+            payouts
+        }
+
+        let forward = build_claimed_payouts([0, 1, 2]);
+        let reverse = build_claimed_payouts([2, 1, 0]);
+        let shuffled = build_claimed_payouts([1, 0, 2]);
+
+        assert_eq!(forward, reverse);
+        assert_eq!(forward, shuffled);
+    }
+
 }
