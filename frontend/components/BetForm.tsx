@@ -4,6 +4,7 @@ import { Bet, BetSide, Market } from "@/lib/api";
 import { BetAmountInput } from "./BetAmountInput";
 import { TransactionStatusModal, type TxStatus } from "./TransactionStatusModal";
 import { usePlaceBet } from "@/hooks/usePlaceBet";
+import { useWallet } from "@/hooks/useWallet";
 
 const MIN_AMOUNT_XLM = 1;
 const MAX_AMOUNT_XLM = 10000;
@@ -51,8 +52,34 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
   const [txError, setTxError] = useState<string | null>(null);
   const [estimate, setEstimate] = useState<FeeEstimate | null>(null);
   const [isEstimating, setIsEstimating] = useState(false);
+  const [reviewAddress, setReviewAddress] = useState<string | null>(null);
 
   const { placeBet, isLoading } = usePlaceBet(market.id, market.contractAddress);
+  const { address } = useWallet();
+
+  // The review is bound to the account that was connected when it was opened.
+  // If the wallet changes before signing, the review becomes stale and must be
+  // re-confirmed under the new account.
+  const isReviewStale = reviewAddress !== null && reviewAddress !== address;
+  const displayAddress = reviewAddress ?? address;
+======>>> REPLACE
+
+<<<<<<< SEARCH
+  const allDisabled = isLocked || isLoading;
+  const canSubmit = !allDisabled && !!side && isAmountValid;
+=======
+  const allDisabled = isLocked || isLoading;
+  const canSubmit = !allDisabled && !!side && isAmountValid && !isReviewStale;
+
+  // Capture the connected account when a review becomes available, and refresh
+  // it whenever the wallet changes so the displayed details stay accurate.
+  useEffect(() => {
+    if (!isAmountValid || !side) {
+      setReviewAddress(null);
+      return;
+    }
+    setReviewAddress(address);
+  }, [isAmountValid, side, address]);
 
   const isLocked = market.status !== "Open";
   const numericAmount = parseFloat(amount);
@@ -178,6 +205,12 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
       {isAmountValid && (
         <dl aria-live="polite" className="rounded-lg bg-gray-900/60 p-3 text-sm space-y-1">
           <div className="flex items-center justify-between">
+            <dt className="text-gray-400">Signing account</dt>
+            <dd className="text-gray-200 font-mono truncate" title={displayAddress ?? undefined}>
+              {displayAddress ?? "No wallet connected"}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between">
             <dt className="text-gray-400">Network fee</dt>
             <dd className="text-gray-200 tabular-nums">
               {isEstimating || !formatted.networkFee
@@ -202,13 +235,19 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
         </dl>
       )}
 
+      {isReviewStale && (
+        <p role="alert" className="text-sm text-yellow-400">
+          Wallet changed. Review the updated details and confirm again.
+        </p>
+      )}
+
       <button
         type="button"
         onClick={handleSubmit}
         disabled={!canSubmit}
         className={`w-full h-11 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-black font-semibold rounded-lg transition-colors ${focusRing}`}
       >
-        {isLoading ? "Processing…" : "Confirm Bet"}
+        {isLoading ? "Processing…" : isReviewStale ? "Confirm with new account" : "Confirm Bet"}
       </button>
 
       {txStatus && (
