@@ -7,8 +7,8 @@ use soroban_sdk::{
     contract, contractimpl, contracttype, Address, Bytes, Env, IntoVal, String, Symbol, Vec,
 };
 use types::{
-    Bet, BetSide, Fighter, Market, MarketStatus, Outcome, ProtocolConfig, RefundEligibility,
-    SettledOutcome,
+    Bet, BetSide, ClaimPhase, ClaimPhaseInfo, Fighter, Market, MarketStatus, Outcome,
+    ProtocolConfig, RefundEligibility, SettledOutcome,
 };
 
 // ─── STORAGE KEYS ─────────────────────────────────────────────────────────────
@@ -943,6 +943,53 @@ impl MarketContract {
         }
 
         RefundEligibility::Eligible
+    }
+
+    /// Read-only view of the earliest currently applicable claim phase for
+    /// this market, with any known deadline (C-172).
+    ///
+    /// A zero claimable amount is ambiguous to clients: this distinguishes
+    /// "market not yet resolved" from "resolved but still inside the
+    /// dispute window / a dispute is raised" from "claims are available
+    /// now". Purely additive: does not change `claim_winnings` or
+    /// `claim_all` behaviour.
+    pub fn claim_phase(env: Env) -> ClaimPhaseInfo {
+        let market = Self::read_market(&env);
+
+        if market.status != MarketStatus::Resolved {
+            return ClaimPhaseInfo {
+                phase: ClaimPhase::AwaitingResolution,
+                deadline: None,
+            };
+        }
+
+        let dispute_window_end = market.resolved_at + market.dispute_window_sec;
+        let now = env.ledger().timestamp();
+        let dispute_active: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeRaised)
+            .unwrap_or(false);
+
+        if dispute_active {
+            // An active dispute has no fixed resolution time.
+            return ClaimPhaseInfo {
+                phase: ClaimPhase::PendingFinalization,
+                deadline: None,
+            };
+        }
+
+        if now < dispute_window_end {
+            return ClaimPhaseInfo {
+                phase: ClaimPhase::PendingFinalization,
+                deadline: Some(dispute_window_end),
+            };
+        }
+
+        ClaimPhaseInfo {
+            phase: ClaimPhase::Available,
+            deadline: None,
+        }
     }
 
 
