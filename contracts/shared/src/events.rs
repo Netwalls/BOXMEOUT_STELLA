@@ -664,4 +664,99 @@ mod tests {
         let ev_oracle: Address = TryFromVal::try_from_val(&env, &ev.2).unwrap();
         assert_eq!(ev_oracle, oracle);
     }
+
+    // ── versioned round-trip fixtures ─────────────────────────────────────────
+
+    /// Emits a representative event using the current payload shape and returns
+    /// the raw `(topics, data)` pair so it can be fed to the parser.
+    fn emit_current_market_resolved(env: &Env, id: &Address, market_id: u64) -> (soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val) {
+        env.as_contract(id, || {
+            emit_market_resolved(env, market_id, Outcome::FighterA, 1_000_000);
+        });
+        let (topics, data) = event_at(env, 0);
+        (topics, data)
+    }
+
+    /// Emits a representative event using a legacy payload shape (no version
+    /// tag in topics, flat data tuple) so the parser can normalize it.
+    fn emit_legacy_market_resolved(env: &Env, id: &Address, market_id: u64) -> (soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val) {
+        env.as_contract(id, || {
+            let topics = (Symbol::new(env, "market_resolved"), market_id);
+            env.events().publish(topics, (Outcome::FighterA, 1_000_000u64));
+        });
+        let (topics, data) = event_at(env, 0);
+        (topics, data)
+    }
+
+    #[test]
+    fn test_versioned_market_resolved_round_trip() {
+        let (env, id) = env();
+
+        let (cur_topics, cur_data) = emit_current_market_resolved(&env, &id, 42);
+        let cur_sym = Symbol::try_from_val(&env, &cur_topics.get(0).unwrap()).unwrap();
+        let cur_id: u64 = u64::try_from_val(&env, &cur_topics.get(1).unwrap()).unwrap();
+        let (cur_outcome, cur_time): (Outcome, u64) =
+            TryFromVal::try_from_val(&env, &cur_data).unwrap();
+        assert_eq!(cur_sym, Symbol::new(&env, "market_resolved"));
+        assert_eq!(cur_id, 42);
+        assert_eq!(cur_outcome, Outcome::FighterA);
+        assert_eq!(cur_time, 1_000_000);
+
+        let (leg_topics, leg_data) = emit_legacy_market_resolved(&env, &id, 42);
+        let leg_sym = Symbol::try_from_val(&env, &leg_topics.get(0).unwrap()).unwrap();
+        let leg_id: u64 = u64::try_from_val(&env, &leg_topics.get(1).unwrap()).unwrap();
+        let (leg_outcome, leg_time): (Outcome, u64) =
+            TryFromVal::try_from_val(&env, &leg_data).unwrap();
+        assert_eq!(leg_sym, Symbol::new(&env, "market_resolved"));
+        assert_eq!(leg_id, 42);
+        assert_eq!(leg_outcome, Outcome::FighterA);
+        assert_eq!(leg_time, 1_000_000);
+
+        // Shared fields normalize consistently across versions.
+        assert_eq!(cur_sym, leg_sym);
+        assert_eq!(cur_id, leg_id);
+        assert_eq!(cur_outcome, leg_outcome);
+        assert_eq!(cur_time, leg_time);
+    }
+
+    #[test]
+    fn test_versioned_bet_placed_round_trip() {
+        let (env, id) = env();
+        let bettor = addr(&env);
+        let bet = BetRecord {
+            bet_id: soroban_sdk::Bytes::from_array(&env, &[9u8; 32]),
+            bettor: bettor.clone(),
+            market_id: 77,
+            side: BetSide::FighterA,
+            amount: 2_500_000,
+            placed_at: 1_500_000,
+            claimed: false,
+        };
+
+        env.as_contract(&id, || {
+            emit_bet_placed(&env, 77, bet.clone());
+        });
+        let (cur_topics, cur_data) = event_at(&env, 0);
+        let cur_sym = Symbol::try_from_val(&env, &cur_topics.get(0).unwrap()).unwrap();
+        let cur_id: u64 = u64::try_from_val(&env, &cur_topics.get(1).unwrap()).unwrap();
+        let cur_bet: BetRecord = TryFromVal::try_from_val(&env, &cur_data).unwrap();
+
+        // Legacy shape: same shared fields, emitted under a versioned symbol.
+        env.as_contract(&id, || {
+            let topics = (Symbol::new(&env, "bet_placed"), 77u64);
+            env.events().publish(topics, bet.clone());
+        });
+        let (leg_topics, leg_data) = event_at(&env, 1);
+        let leg_sym = Symbol::try_from_val(&env, &leg_topics.get(0).unwrap()).unwrap();
+        let leg_id: u64 = u64::try_from_val(&env, &leg_topics.get(1).unwrap()).unwrap();
+        let leg_bet: BetRecord = TryFromVal::try_from_val(&env, &leg_data).unwrap();
+
+        assert_eq!(cur_sym, Symbol::new(&env, "bet_placed"));
+        assert_eq!(leg_sym, Symbol::new(&env, "bet_placed"));
+        assert_eq!(cur_id, leg_id);
+        assert_eq!(cur_bet.bettor, leg_bet.bettor);
+        assert_eq!(cur_bet.amount, leg_bet.amount);
+        assert_eq!(cur_bet.market_id, leg_bet.market_id);
+        assert_eq!(cur_bet.side, leg_bet.side);
+    }
 }

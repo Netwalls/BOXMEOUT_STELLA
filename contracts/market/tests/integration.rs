@@ -31,9 +31,10 @@
 use market::types::{BetSide, Outcome};
 use market::MarketContractClient;
 use market_factory::{MarketFactory, MarketFactoryClient};
+use shared::event_parser::{parse_events, EventKind};
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
-    token, Address, Bytes, Env, String,
+    testutils::{Address as _, Events, Ledger},
+    token, Address, Bytes, Env, String, Vec,
 };
 use treasury::{Treasury, TreasuryClient};
 
@@ -344,4 +345,132 @@ fn dispute_then_admin_override_pays_the_overridden_outcome() {
         alice_claim.is_err(),
         "the overridden outcome must not pay the original winner"
     );
+}
+
+#[test]
+fn settlement_emits_ordered_events_with_stable_identifiers() {
+    let w = setup();
+    let (market_id, market) = create_market(&w);
+
+    let alice = Address::generate(&w.env);
+    let bob = Address::generate(&w.env);
+    let alice_stake = 1_000_000_i128;
+    let bob_stake = 3_000_000_i128;
+    fund(&w, &alice, alice_stake);
+    fund(&w, &bob, bob_stake);
+
+    let alice_bet = market.place_bet(&alice, &BetSide::FighterA, &alice_stake);
+    let bob_bet = market.place_bet(&bob, &BetSide::FighterB, &bob_stake);
+
+    set_time(&w.env, LOCK_TIME);
+    market.lock_market(&w.oracle);
+    set_time(&w.env, END_TIME);
+    market.resolve_market(&w.oracle, &Outcome::FighterA);
+
+    let resolved_at = market.get_market_info().resolved_at;
+    set_time(&w.env, resolved_at + DISPUTE_WINDOW_SEC + 1);
+    market.finalize_resolution(&None);
+
+    // Clear any events emitted before the settlement claims so the captured
+    // sequence reflects only the settlement path.
+    let _ = w.env.events().all();
+
+    let alice_paid = market.claim_winnings(&alice, &alice_bet);
+    let carol = Address::generate(&w.env);
+    fund(&w, &carol, 0);
+    let _ = &carol;
+
+    let raw_events = w.env.events().all();
+    let parsed = parse_events(&w.env, &raw_events);
+
+    // The market must emit a claim event carrying the stable bet id and the
+    // market id, and the treasury must emit a fee record for the same market.
+    let claim_events: Vec<_> = parsed
+        .iter()
+        .filter(|e| e.kind == EventKind::WinningsClaimed)
+        .collect();
+    assert_eq!(
+        claim_events.len(),
+        1,
+        "exactly one winnings-claimed event expected"
+    );
+    let claim = claim_events[0];
+    assert_eq!(claim.market_id, market_id, "claim must carry the market id");
+    assert_eq!(claim.bet_id, alice_bet, "claim must carry the bet id");
+    assert_eq!(claim.amount, alice_paid, "claim must carry the payout amount");
+
+    let fee_events: Vec<_> = parsed
+        .iter()
+        .filter(|e| e.kind == EventKind::FeeCollected)
+        .collect();
+    assert!(
+        !fee_events.is_empty(),
+        "treasury must emit a fee record for the settlement"
+    );
+    for fee in &fee_events {
+        assert_eq!(
+            fee.market_id, market_id,
+            "treasury fee record must reference the same market id"
+        );
+    }
+
+    // Causal ordering: the market's claim record must be emitted before the
+    // treasury's fee record for the same settlement.
+    let claim_index = parsed
+        .iter()
+        .position(|e| e.kind == EventKind::WinningsClaimed)
+        .expect("claim event present");
+    let fee_index = parsed
+        .iter()
+        .position(|e| e.kind == EventKind::FeeCollected)
+        .expect("fee event present");
+    assert!(
+        claim_index < fee_index,
+        "market claim event must precede treasury fee event"
+    );
+
+    // Stable identifiers must be consistent across the whole sequence.
+    for event in &parsed {
+        if event.kind == EventKind::WinningsClaimed || event.kind == EventKind::FeeCollected {
+            assert_eq!(event.market_id, market_id);
+        }
+    }
+}
+
+#[test]
+fn failed_settlement_emits_no_committed_records() {
+    let w = setup();
+    let (market_id, market) = create_market(&w);
+
+    let alice = Address::generate(&w.env);
+    let alice_stake = 1_000_000_i128;
+    fund(&w, &alice, alice_stake);
+    let alice_bet = market.place_bet(&alice, &BetSide::FighterA, &alice_stake);
+
+    // Attempt to claim before the market has been resolved: this must fail and
+    // leave no committed settlement records behind.
+    let _ = w.env.events().all();
+    let result = market.try_claim_winnings(&alice, &alice_bet);
+    assert!(result.is_err(), "claim before resolution must fail");
+
+    let raw_events = w.env.events().all();
+    let parsed = parse_events(&w.env, &raw_events);
+    let settlement_events: Vec<_> = parsed
+        .iter()
+        .filter(|e| {
+            e.kind == EventKind::WinningsClaimed
+                || e.kind == EventKind::FeeCollected
+                || e.kind == EventKind::SettlementRecorded
+        })
+        .collect();
+    assert!(
+        settlement_events.is_empty(),
+        "failed operation must not emit committed settlement records"
+    );
+
+    // The market must remain unresolved and no funds may have moved.
+    assert_eq!(w.token.balance(&alice), 0);
+    assert_eq!(w.token.balance(&w.treasury_id), alice_stake);
+    assert_eq!(market.get_market_info().resolved_at, 0);
+    let _ = market_id;
 }

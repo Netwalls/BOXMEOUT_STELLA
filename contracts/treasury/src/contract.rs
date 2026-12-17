@@ -613,6 +613,30 @@ impl Treasury {
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized))
     }
 
+    /// Returns the current fee schedule in a single coherent read (C-188).
+    ///
+    /// Read-only — does not modify state. Bundles the configured fee rate in
+    /// basis points, the basis-point denominator (`BPS_DENOMINATOR`), and the
+    /// configured fee recipient so callers can compute fee previews without
+    /// issuing multiple cross-contract reads.
+    ///
+    /// # Returns
+    ///
+    /// Returns a [`FeeSchedule`] reflecting the stored fee configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the treasury has not been initialized.
+    pub fn get_fee_schedule(env: Env) -> FeeSchedule {
+        let fee_bps = Self::get_fee_bps(env.clone());
+        let fee_recipient = Self::get_fee_recipient(env.clone());
+        FeeSchedule {
+            fee_bps,
+            bps_denominator: BPS_DENOMINATOR,
+            fee_recipient,
+        }
+    }
+
     // ─── C-65: Two-step admin rotation ────────────────────────────────────────
 
     /// Nominates `new_admin` as the pending administrator.
@@ -777,3 +801,50 @@ impl Treasury {
 }
 
 // ─── TESTS ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod fee_schedule_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    fn setup(env: &Env) -> (Address, Address, Address, Address, Address) {
+        let admin = Address::generate(env);
+        let fee_recipient = Address::generate(env);
+        let factory = Address::generate(env);
+        let token = Address::generate(env);
+        let contract_id = env.register(Treasury, ());
+        let client = TreasuryClient::new(env, &contract_id);
+        client.initialize(&admin, &200u32, &fee_recipient, &factory, &token, &1_000_000i128);
+        (contract_id, admin, fee_recipient, factory, token)
+    }
+
+    #[test]
+    fn get_fee_schedule_after_initialize() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (contract_id, _admin, fee_recipient, _factory, _token) = setup(&env);
+        let client = TreasuryClient::new(&env, &contract_id);
+
+        let schedule = client.get_fee_schedule();
+        assert_eq!(schedule.fee_bps, 200);
+        assert_eq!(schedule.bps_denominator, BPS_DENOMINATOR);
+        assert_eq!(schedule.fee_recipient, fee_recipient);
+    }
+
+    #[test]
+    fn get_fee_schedule_reflects_fee_config_changes() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (contract_id, admin, _fee_recipient, _factory, _token) = setup(&env);
+        let client = TreasuryClient::new(&env, &contract_id);
+
+        client.set_fee_bps(&admin, &350u32);
+        let new_recipient = Address::generate(&env);
+        client.set_fee_recipient(&admin, &new_recipient);
+
+        let schedule = client.get_fee_schedule();
+        assert_eq!(schedule.fee_bps, 350);
+        assert_eq!(schedule.bps_denominator, BPS_DENOMINATOR);
+        assert_eq!(schedule.fee_recipient, new_recipient);
+    }
+}
