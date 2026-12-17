@@ -114,6 +114,79 @@ of the factory, market and treasury (including how to pass `Bytes` ids,
 `Address`, enums such as `Outcome`/`BetSide` and `Option` values), see
 [`docs/contracts-cli.md`](../docs/contracts-cli.md).
 
+## Using the contract bindings from Node
+
+Backend scripts (indexers, settlement jobs, admin tooling) can call the
+contracts without a browser wallet by importing the generated contract
+bindings and talking to Soroban RPC directly.
+
+The example below is a read-only query against a placeholder contract address.
+It shows typed argument construction (a `Bytes` market id and an `i128`
+amount) and how integers are handled.
+
+```js
+// backend/query-market.mjs
+import { Contract, Networks, TransactionBuilder, BASE_FEE, rpc, scValToNative } from '@stellar/stellar-sdk';
+import { Client as FactoryClient } from './bindings/factory.js'; // generated bindings
+
+// Placeholder addresses — replace with your deployed ids.
+const RPC_URL = 'https://soroban-testnet.stellar.org';
+const FACTORY_ID = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
+const MARKET_ID = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4';
+
+const server = new rpc.Server(RPC_URL);
+
+// Typed argument construction: Bytes ids are passed as Buffers/Uint8Arrays,
+// addresses as strings, and i128/u64 values as BigInt.
+const marketId = Buffer.from('market-001', 'utf8'); // Bytes
+const amount = 1_000_000n;                          // i128, in stroops (1 XLM = 10_000_000n)
+
+const factory = new FactoryClient({
+  contractId: FACTORY_ID,
+  networkPassphrase: Networks.TESTNET,
+  rpcUrl: RPC_URL,
+});
+
+// Read-only query — no signing key required.
+const market = await factory.get_market_info({ market_id: marketId });
+console.log('market:', market);
+
+// Integer handling: i128/u64 come back as BigInt (or string for very large
+// values). Keep them as BigInt/string end-to-end; never coerce to Number.
+const poolA = BigInt(market.pool_a);
+const poolB = BigInt(market.pool_b);
+console.log(`pool A: ${poolA} stroops, pool B: ${poolB} stroops`);
+console.log(`total: ${(poolA + poolB) / 10_000_000n} XLM`);
+```
+
+### Integer handling notes
+
+- **Stroops**: all token amounts are `i128` in stroops (`1 XLM = 10_000_000`).
+- **BigInt**: `i128` and `u64` values are represented as `BigInt` in JS. Pass
+  them as `BigInt` literals (`1_000_000n`) when constructing arguments and keep
+  them as `BigInt`/`string` when reading results — converting to `Number` loses
+  precision above `2^53 - 1`.
+- **Bytes**: `Bytes` ids (market ids, bet ids) are passed as `Buffer` or
+  `Uint8Array` and returned as `Buffer`/`Uint8Array`; decode with `.toString('utf8')`
+  or `.toString('hex')` as appropriate.
+- **Addresses**: `Address` values are passed and returned as Stellar `G...`/`C...`
+  strings.
+
+### Example smoke check
+
+The example ships with a smoke check that runs the script against a **mocked
+RPC** (no network access or funded account required) and asserts the typed
+arguments and integer handling behave as documented. It runs on the supported
+Node version (Node 20 LTS, matching CI):
+
+```bash
+node --test backend/query-market.smoke.test.mjs
+```
+
+The smoke check stubs `rpc.Server` so `get_market_info` returns a fixture
+`Market` struct, then verifies the `Bytes` market id and `i128` pool values are
+handled as `Buffer` and `BigInt` respectively.
+
 ## Events Reference
 
 ### market_created
