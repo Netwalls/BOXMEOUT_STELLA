@@ -234,19 +234,31 @@ fn decode_claim_receipt(env: &Env, data: &Val) -> Result<ClaimReceipt, ParseErro
 ///
 /// Topics: `(Symbol("market_created"), market_id: u64)`
 /// Data:   `(contract_address: Address, match_id: String)`
+///
+/// Legacy payload form: the pre-versioning emitter packed the payload as a
+/// `#[contracttype]` map with symbol keys (`contract_address`, `match_id`).
+/// Both the tuple (current) and map (legacy) encodings are accepted.
 pub fn parse_market_created_event(
     env: &Env,
     topics: &Vec<Val>,
     data: &Val,
 ) -> Result<MarketCreatedEvent, ParseError> {
     let market_id: u64 = get_topic(env, topics, 1)?;
-    let elems = decode_tuple_elems(env, data, 2)?;
-    let contract_address: Address = tuple_elem(env, &elems, 0)?;
-    let match_id: String = tuple_elem(env, &elems, 1)?;
+    if let Ok(elems) = decode_tuple_elems(env, data, 2) {
+        let contract_address: Address = tuple_elem(env, &elems, 0)?;
+        let match_id: String = tuple_elem(env, &elems, 1)?;
+        return Ok(MarketCreatedEvent {
+            market_id,
+            contract_address,
+            match_id,
+        });
+    }
+    const LEGACY_FIELDS: [&str; 2] = ["contract_address", "match_id"];
+    let map = decode_struct_fields(env, data, &LEGACY_FIELDS)?;
     Ok(MarketCreatedEvent {
         market_id,
-        contract_address,
-        match_id,
+        contract_address: struct_field(env, &map, "contract_address")?,
+        match_id: struct_field(env, &map, "match_id")?,
     })
 }
 
@@ -271,19 +283,31 @@ pub fn parse_market_locked_event(
 ///
 /// Topics: `(Symbol("market_resolved"), market_id: u64)`
 /// Data:   `(outcome: Outcome, resolved_at: u64)`
+///
+/// Legacy payload form: a `#[contracttype]` map with symbol keys (`outcome`,
+/// `resolved_at`). Both the tuple (current) and map (legacy) encodings are
+/// accepted.
 pub fn parse_market_resolved_event(
     env: &Env,
     topics: &Vec<Val>,
     data: &Val,
 ) -> Result<MarketResolvedEvent, ParseError> {
     let market_id: u64 = get_topic(env, topics, 1)?;
-    let elems = decode_tuple_elems(env, data, 2)?;
-    let outcome: Outcome = tuple_elem(env, &elems, 0)?;
-    let resolved_at: u64 = tuple_elem(env, &elems, 1)?;
+    if let Ok(elems) = decode_tuple_elems(env, data, 2) {
+        let outcome: Outcome = tuple_elem(env, &elems, 0)?;
+        let resolved_at: u64 = tuple_elem(env, &elems, 1)?;
+        return Ok(MarketResolvedEvent {
+            market_id,
+            outcome,
+            resolved_at,
+        });
+    }
+    const LEGACY_FIELDS: [&str; 2] = ["outcome", "resolved_at"];
+    let map = decode_struct_fields(env, data, &LEGACY_FIELDS)?;
     Ok(MarketResolvedEvent {
         market_id,
-        outcome,
-        resolved_at,
+        outcome: struct_field(env, &map, "outcome")?,
+        resolved_at: struct_field(env, &map, "resolved_at")?,
     })
 }
 
@@ -319,21 +343,34 @@ pub fn parse_winnings_claimed_event(
 ///
 /// Topics: `(Symbol("refund_claimed"), market_id: u64)`
 /// Data:   `(bettor: Address, bet_id: Bytes, amount: i128)`
+///
+/// Legacy payload form: a `#[contracttype]` map with symbol keys (`bettor`,
+/// `bet_id`, `amount`). Both the tuple (current) and map (legacy) encodings
+/// are accepted.
 pub fn parse_refund_claimed_event(
     env: &Env,
     topics: &Vec<Val>,
     data: &Val,
 ) -> Result<RefundClaimedEvent, ParseError> {
     let market_id: u64 = get_topic(env, topics, 1)?;
-    let elems = decode_tuple_elems(env, data, 3)?;
-    let bettor: Address = tuple_elem(env, &elems, 0)?;
-    let bet_id: Bytes = tuple_elem(env, &elems, 1)?;
-    let amount: i128 = tuple_elem(env, &elems, 2)?;
+    if let Ok(elems) = decode_tuple_elems(env, data, 3) {
+        let bettor: Address = tuple_elem(env, &elems, 0)?;
+        let bet_id: Bytes = tuple_elem(env, &elems, 1)?;
+        let amount: i128 = tuple_elem(env, &elems, 2)?;
+        return Ok(RefundClaimedEvent {
+            market_id,
+            bettor,
+            bet_id,
+            amount,
+        });
+    }
+    const LEGACY_FIELDS: [&str; 3] = ["bettor", "bet_id", "amount"];
+    let map = decode_struct_fields(env, data, &LEGACY_FIELDS)?;
     Ok(RefundClaimedEvent {
         market_id,
-        bettor,
-        bet_id,
-        amount,
+        bettor: struct_field(env, &map, "bettor")?,
+        bet_id: struct_field(env, &map, "bet_id")?,
+        amount: struct_field(env, &map, "amount")?,
     })
 }
 
@@ -386,19 +423,31 @@ pub fn parse_dispute_resolved_event(
 ///
 /// Topics: `(Symbol("resolution_disputed"), market_id: u64)`
 /// Data:   `(disputer: Address, reason: Bytes)`
+///
+/// Legacy payload form: a `#[contracttype]` map with symbol keys (`disputer`,
+/// `reason`). Both the tuple (current) and map (legacy) encodings are
+/// accepted.
 pub fn parse_resolution_disputed_event(
     env: &Env,
     topics: &Vec<Val>,
     data: &Val,
 ) -> Result<ResolutionDisputedEvent, ParseError> {
     let market_id: u64 = get_topic(env, topics, 1)?;
-    let elems = decode_tuple_elems(env, data, 2)?;
-    let disputer: Address = tuple_elem(env, &elems, 0)?;
-    let reason: Bytes = tuple_elem(env, &elems, 1)?;
+    if let Ok(elems) = decode_tuple_elems(env, data, 2) {
+        let disputer: Address = tuple_elem(env, &elems, 0)?;
+        let reason: Bytes = tuple_elem(env, &elems, 1)?;
+        return Ok(ResolutionDisputedEvent {
+            market_id,
+            disputer,
+            reason,
+        });
+    }
+    const LEGACY_FIELDS: [&str; 2] = ["disputer", "reason"];
+    let map = decode_struct_fields(env, data, &LEGACY_FIELDS)?;
     Ok(ResolutionDisputedEvent {
         market_id,
-        disputer,
-        reason,
+        disputer: struct_field(env, &map, "disputer")?,
+        reason: struct_field(env, &map, "reason")?,
     })
 }
 
@@ -625,6 +674,141 @@ mod tests {
         let empty: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
         let dummy_data: soroban_sdk::Val = soroban_sdk::Val::from_void().into();
         let result = parse_market_locked_event(&env, &empty, &dummy_data);
+        assert_eq!(result.unwrap_err(), ParseError::InvalidLength);
+    }
+
+    /// Builds the legacy map-encoded payload for `market_created`.
+    fn legacy_market_created_data(
+        env: &Env,
+        contract: &Address,
+        match_id: &soroban_sdk::String,
+    ) -> soroban_sdk::Val {
+        let mut map: soroban_sdk::Map<soroban_sdk::Symbol, soroban_sdk::Val> =
+            soroban_sdk::Map::new(env);
+        map.set(
+            soroban_sdk::Symbol::new(env, "contract_address"),
+            contract.into_val(env),
+        );
+        map.set(
+            soroban_sdk::Symbol::new(env, "match_id"),
+            match_id.into_val(env),
+        );
+        map.into_val(env)
+    }
+
+    #[test]
+    fn test_parse_market_created_event_legacy_map_payload() {
+        use soroban_sdk::IntoVal;
+        let (env, _id) = setup();
+        let contract = addr(&env);
+        let match_id = s(&env, "FURY-USYK");
+        let mut topics: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+        topics.push_back(soroban_sdk::Symbol::new(&env, "market_created").into_val(&env));
+        topics.push_back(1u64.into_val(&env));
+        let data = legacy_market_created_data(&env, &contract, &match_id);
+        let parsed = parse_market_created_event(&env, &topics, &data).unwrap();
+        assert_eq!(parsed.market_id, 1);
+        assert_eq!(parsed.contract_address, contract);
+        assert_eq!(parsed.match_id, match_id);
+    }
+
+    #[test]
+    fn test_parse_market_resolved_event_legacy_map_payload() {
+        use soroban_sdk::IntoVal;
+        let (env, _id) = setup();
+        let mut topics: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+        topics.push_back(soroban_sdk::Symbol::new(&env, "market_resolved").into_val(&env));
+        topics.push_back(3u64.into_val(&env));
+        let mut map: soroban_sdk::Map<soroban_sdk::Symbol, soroban_sdk::Val> =
+            soroban_sdk::Map::new(&env);
+        map.set(
+            soroban_sdk::Symbol::new(&env, "outcome"),
+            Outcome::FighterA.into_val(&env),
+        );
+        map.set(
+            soroban_sdk::Symbol::new(&env, "resolved_at"),
+            1_234u64.into_val(&env),
+        );
+        let data: soroban_sdk::Val = map.into_val(&env);
+        let parsed = parse_market_resolved_event(&env, &topics, &data).unwrap();
+        assert_eq!(parsed.market_id, 3);
+        assert_eq!(parsed.outcome, Outcome::FighterA);
+        assert_eq!(parsed.resolved_at, 1_234);
+    }
+
+    #[test]
+    fn test_parse_refund_claimed_event_legacy_map_payload() {
+        use soroban_sdk::IntoVal;
+        let (env, _id) = setup();
+        let bettor = addr(&env);
+        let bet_id = soroban_sdk::Bytes::from_array(&env, &[6u8; 32]);
+        let mut topics: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+        topics.push_back(soroban_sdk::Symbol::new(&env, "refund_claimed").into_val(&env));
+        topics.push_back(6u64.into_val(&env));
+        let mut map: soroban_sdk::Map<soroban_sdk::Symbol, soroban_sdk::Val> =
+            soroban_sdk::Map::new(&env);
+        map.set(
+            soroban_sdk::Symbol::new(&env, "bettor"),
+            bettor.clone().into_val(&env),
+        );
+        map.set(
+            soroban_sdk::Symbol::new(&env, "bet_id"),
+            bet_id.clone().into_val(&env),
+        );
+        map.set(
+            soroban_sdk::Symbol::new(&env, "amount"),
+            3_000_000i128.into_val(&env),
+        );
+        let data: soroban_sdk::Val = map.into_val(&env);
+        let parsed = parse_refund_claimed_event(&env, &topics, &data).unwrap();
+        assert_eq!(parsed.market_id, 6);
+        assert_eq!(parsed.bettor, bettor);
+        assert_eq!(parsed.bet_id, bet_id);
+        assert_eq!(parsed.amount, 3_000_000);
+    }
+
+    #[test]
+    fn test_parse_resolution_disputed_event_legacy_map_payload() {
+        use soroban_sdk::IntoVal;
+        let (env, _id) = setup();
+        let disputer = addr(&env);
+        let reason = soroban_sdk::Bytes::from_slice(&env, b"wrong winner");
+        let mut topics: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+        topics.push_back(soroban_sdk::Symbol::new(&env, "resolution_disputed").into_val(&env));
+        topics.push_back(10u64.into_val(&env));
+        let mut map: soroban_sdk::Map<soroban_sdk::Symbol, soroban_sdk::Val> =
+            soroban_sdk::Map::new(&env);
+        map.set(
+            soroban_sdk::Symbol::new(&env, "disputer"),
+            disputer.clone().into_val(&env),
+        );
+        map.set(
+            soroban_sdk::Symbol::new(&env, "reason"),
+            reason.clone().into_val(&env),
+        );
+        let data: soroban_sdk::Val = map.into_val(&env);
+        let parsed = parse_resolution_disputed_event(&env, &topics, &data).unwrap();
+        assert_eq!(parsed.market_id, 10);
+        assert_eq!(parsed.disputer, disputer);
+        assert_eq!(parsed.reason, reason);
+    }
+
+    #[test]
+    fn test_parse_market_created_event_rejects_malformed_payload() {
+        use soroban_sdk::IntoVal;
+        let (env, _id) = setup();
+        let mut topics: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+        topics.push_back(soroban_sdk::Symbol::new(&env, "market_created").into_val(&env));
+        topics.push_back(1u64.into_val(&env));
+        // Map with a missing field must not be accepted.
+        let mut map: soroban_sdk::Map<soroban_sdk::Symbol, soroban_sdk::Val> =
+            soroban_sdk::Map::new(&env);
+        map.set(
+            soroban_sdk::Symbol::new(&env, "contract_address"),
+            addr(&env).into_val(&env),
+        );
+        let data: soroban_sdk::Val = map.into_val(&env);
+        let result = parse_market_created_event(&env, &topics, &data);
         assert_eq!(result.unwrap_err(), ParseError::InvalidLength);
     }
 }

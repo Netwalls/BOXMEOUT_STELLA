@@ -613,6 +613,88 @@ impl Treasury {
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized))
     }
 
+    /// Returns the aggregate amount withdrawn during a specific ledger day.
+    ///
+    /// A ledger day is the UTC day derived from the ledger timestamp
+    /// (`timestamp / 86_400`). The aggregate is accumulated from the
+    /// withdrawal log entries recorded by `withdraw_fees` and
+    /// `emergency_drain`.
+    ///
+    /// Read-only — does not modify state.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The Soroban execution environment.
+    /// * `day` - The ledger day index (`timestamp / 86_400`) to query.
+    ///
+    /// # Returns
+    ///
+    /// Returns the total amount withdrawn during `day`, in stroops. If no
+    /// withdrawals were recorded for that day — including days that predate
+    /// the retention window of the withdrawal log — this returns `0`. Callers
+    /// that need complete history should index the withdrawal events.
+    pub fn get_withdrawn_for_day(env: Env, day: u64) -> i128 {
+        let log: Vec<(Address, i128, u64)> = env
+            .storage()
+            .persistent()
+            .get(&key_wlog(&env))
+            .unwrap_or(Vec::new(&env));
+        let mut total: i128 = 0;
+        for entry in log.iter() {
+            let (_, amount, ts) = entry;
+            if ts / 86_400 == day {
+                total = total.saturating_add(amount);
+            }
+        }
+        total
+    }
+
+    /// Returns a read-only accounting health summary for the treasury.
+    ///
+    /// Compares the actual token balance held by the contract against the
+    /// tracked fee and escrow components so an operator can spot drift from a
+    /// single snapshot.
+    ///
+    /// Read-only — does not modify state.
+    ///
+    /// # Returns
+    ///
+    /// Returns `(actual_balance, tracked_fees, tracked_escrow, difference)`
+    /// where:
+    /// - `actual_balance` is the token balance held by this contract, in
+    ///   atomic units (stroops).
+    /// - `tracked_fees` is the lifetime cumulative fees tracked in
+    ///   `TOTAL_FEES`, in atomic units.
+    /// - `tracked_escrow` is the tracked escrow balance (`BALANCE` minus
+    ///   tracked fees, floored at zero), in atomic units.
+    /// - `difference` is `actual_balance - (tracked_fees + tracked_escrow)`,
+    ///   explicitly labeled as the observed accounting difference. A non-zero
+    ///   value indicates drift between on-chain tokens and tracked state.
+    pub fn get_accounting_health(env: Env) -> (i128, i128, i128, i128) {
+        let token_addr: Address = env
+            .storage()
+            .persistent()
+            .get(&key_token(&env))
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized));
+        let actual_balance = token::Client::new(&env, &token_addr)
+            .balance(&env.current_contract_address());
+
+        let tracked_fees: i128 = env
+            .storage()
+            .persistent()
+            .get(&key_total_fees(&env))
+            .unwrap_or(0);
+        let tracked_balance: i128 = env
+            .storage()
+            .persistent()
+            .get(&key_balance(&env))
+            .unwrap_or(0);
+        let tracked_escrow = tracked_balance.saturating_sub(tracked_fees).max(0);
+        let difference = actual_balance.saturating_sub(tracked_fees.saturating_add(tracked_escrow));
+
+        (actual_balance, tracked_fees, tracked_escrow, difference)
+    }
+
     // ─── C-65: Two-step admin rotation ────────────────────────────────────────
 
     /// Nominates `new_admin` as the pending administrator.
