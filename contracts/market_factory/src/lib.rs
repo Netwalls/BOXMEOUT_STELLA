@@ -403,6 +403,26 @@ impl MarketFactory {
         result
     }
 
+    /// Returns a bounded page of the market registry together with a
+    /// high-water mark (C-164).
+    ///
+    /// The returned `u64` is the total market count (`MARKET_COUNT_KEY`)
+    /// as observed at the moment of this call. Callers paginating across
+    /// multiple calls should keep using the high-water mark from their
+    /// *first* page as the upper bound for subsequent `offset` values,
+    /// rather than re-reading the live count each time — new markets
+    /// created by other transactions while paging increase the live count
+    /// but are appended only at indices >= the original high-water mark,
+    /// so they never shift or duplicate already-seen entries.
+    ///
+    /// `limit` is capped at `MAX_PAGE_SIZE` regardless of the value
+    /// requested, to bound gas.
+    pub fn list_markets_page(env: Env, offset: u32, limit: u32) -> (Vec<MarketInfo>, u64) {
+        let high_water_mark: u64 = env.storage().persistent().get(&MARKET_COUNT_KEY).unwrap_or(0);
+        let page = Self::list_markets(env, offset, limit);
+        (page, high_water_mark)
+    }
+
     /// Step 1 of a two-step admin transfer: records `new_admin` as the
     /// pending admin. Admin rights do not move until `new_admin` calls
     /// `accept_admin`, so a mistyped address cannot brick admin functions.
