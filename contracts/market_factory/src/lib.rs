@@ -19,6 +19,8 @@ const CONFIG_KEY: &str = "CONFIG";
 // Format: ("MARKET_BY_IDX", index) -> market_id
 const PENDING_ADMIN: &str = "PENDING_ADMIN";
 const ORACLE_WHITELIST: &str = "ORACLE_WL";
+// #1763: explicit reason recorded whenever the factory is paused
+const PAUSE_REASON: &str = "PAUSE_REASON";
 
 // Helper functions for per-market keys (#1191)
 fn market_key(market_id: &Bytes) -> (&'static str, Bytes) {
@@ -470,8 +472,13 @@ impl MarketFactory {
         env.storage().persistent().get(&PAUSED).unwrap_or(false)
     }
 
-    /// Pauses the factory. While paused, `create_market` reverts; existing
-    /// markets are unaffected. Emits `protocol_paused`.
+    /// Pauses the factory with no explicit reason recorded (reason reads
+    /// back as an empty string via `get_pause_reason`). While paused,
+    /// `create_market` reverts; existing markets are unaffected. Emits
+    /// `protocol_paused`.
+    ///
+    /// Prefer `pause_factory_with_reason` (C-168) so operators and the
+    /// frontend can surface *why* the factory is paused.
     ///
     /// # Errors
     /// Returns `ContractError::Unauthorized` if `admin` does not match the
@@ -479,12 +486,53 @@ impl MarketFactory {
     pub fn pause_factory(env: Env, admin: Address) -> Result<(), ContractError> {
         Self::require_admin(&env, &admin)?;
         env.storage().persistent().set(&PAUSED, &true);
+        env.storage()
+            .persistent()
+            .set(&PAUSE_REASON, &String::from_str(&env, ""));
         events::emit_protocol_paused(&env);
         Ok(())
     }
 
-    /// Unpauses the factory, re-enabling `create_market`. Emits
-    /// `protocol_unpaused`.
+    /// Pauses the factory and records an explicit, human-readable reason
+    /// (C-168). While paused, `create_market` reverts; existing markets
+    /// are unaffected. Emits `protocol_paused`.
+    ///
+    /// The reason is stored verbatim and returned by `get_pause_reason`
+    /// until the factory is unpaused (or paused again with a new reason).
+    ///
+    /// # Errors
+    /// Returns `ContractError::Unauthorized` if `admin` does not match the
+    /// stored admin.
+    pub fn pause_factory_with_reason(
+        env: Env,
+        admin: Address,
+        reason: String,
+    ) -> Result<(), ContractError> {
+        Self::require_admin(&env, &admin)?;
+        env.storage().persistent().set(&PAUSED, &true);
+        env.storage().persistent().set(&PAUSE_REASON, &reason);
+        events::emit_protocol_paused(&env);
+        Ok(())
+    }
+
+    /// Returns the reason the factory was paused for, if it is currently
+    /// paused (C-168). Returns `None` if the factory is not paused, or
+    /// `Some("")` if it was paused via the reason-less `pause_factory`.
+    pub fn get_pause_reason(env: Env) -> Option<String> {
+        let paused: bool = env.storage().persistent().get(&PAUSED).unwrap_or(false);
+        if !paused {
+            return None;
+        }
+        Some(
+            env.storage()
+                .persistent()
+                .get(&PAUSE_REASON)
+                .unwrap_or_else(|| String::from_str(&env, "")),
+        )
+    }
+
+    /// Unpauses the factory, re-enabling `create_market`. Clears the
+    /// stored pause reason. Emits `protocol_unpaused`.
     ///
     /// # Errors
     /// Returns `ContractError::Unauthorized` if `admin` does not match the
@@ -492,6 +540,7 @@ impl MarketFactory {
     pub fn unpause_factory(env: Env, admin: Address) -> Result<(), ContractError> {
         Self::require_admin(&env, &admin)?;
         env.storage().persistent().set(&PAUSED, &false);
+        env.storage().persistent().remove(&PAUSE_REASON);
         events::emit_protocol_unpaused(&env);
         Ok(())
     }
