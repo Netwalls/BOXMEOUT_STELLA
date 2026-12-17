@@ -120,11 +120,60 @@ impl MarketFactory {
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), ContractError> {
         Self::require_admin(&env, &admin)?;
+
+        let old_wasm_hash: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&MARKET_WASM_HASH)
+            .ok_or(ContractError::NotInitialized)?;
+
         env.storage()
             .persistent()
             .set(&MARKET_WASM_HASH, &new_wasm_hash);
+
+        // C-165: Record this change in a bounded history so integrators can
+        // trace which deployable market code was selected over time.
+        Self::push_wasm_hash_history(&env, old_wasm_hash, new_wasm_hash.clone());
+
         events::emit_contract_upgraded(&env, new_wasm_hash);
         Ok(())
+    }
+
+    /// Appends a `WasmHashChange` entry to the bounded history, dropping the
+    /// oldest entry once `MAX_WASM_HASH_HISTORY` is exceeded (C-165).
+    fn push_wasm_hash_history(env: &Env, old_hash: BytesN<32>, new_hash: BytesN<32>) {
+        let mut history: Vec<WasmHashChange> = env
+            .storage()
+            .persistent()
+            .get(&WASM_HASH_HISTORY)
+            .unwrap_or(Vec::new(env));
+
+        history.push_back(WasmHashChange {
+            old_hash,
+            new_hash,
+            ledger: env.ledger().sequence(),
+            timestamp: env.ledger().timestamp(),
+        });
+
+        while history.len() > MAX_WASM_HASH_HISTORY {
+            history.remove(0);
+        }
+
+        env.storage().persistent().set(&WASM_HASH_HISTORY, &history);
+    }
+
+    /// Returns the bounded history of Market wasm hash changes made via
+    /// `upgrade_market_wasm`, oldest first, capped at the most recent
+    /// `MAX_WASM_HASH_HISTORY` entries (C-165).
+    ///
+    /// Does not include the hash set at `initialize` time (there is no
+    /// "change" to record then); call `get_market_wasm_hash` for the
+    /// current value.
+    pub fn get_wasm_hash_history(env: Env) -> Vec<WasmHashChange> {
+        env.storage()
+            .persistent()
+            .get(&WASM_HASH_HISTORY)
+            .unwrap_or(Vec::new(&env))
     }
 
     /// Returns the crate version this factory contract was built from (C-122).
