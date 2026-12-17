@@ -47,6 +47,11 @@ pub enum DataKey {
     /// Guard flag: set to `true` once `sweep_dust` has been called on this
     /// market. Prevents re-running the dust sweep (C-69 / C-83).
     DustSwept,
+    /// Ledger sequence number recorded the first time a given bet is
+    /// successfully settled (claimed or refunded) (C-174). Written once,
+    /// never overwritten, so later settlement attempts on the same bet can
+    /// always be told apart from the original settlement.
+    FirstSettledLedger(Bytes),
 }
 
 // ─── CONTRACT METADATA ────────────────────────────────────────────────────────
@@ -112,6 +117,28 @@ impl MarketContract {
     /// Delegates to `shared::payout` (#1584).
     fn pro_rata_payout(bettor_stake: i128, net: i128, winning_pool: i128) -> i128 {
         shared::payout::pro_rata_payout(bettor_stake, net, winning_pool)
+    }
+
+    /// Records the ledger sequence number of the first successful settlement
+    /// (claim or refund) for `bet_id` (C-174). Called once per bet, right
+    /// after the `Claimed` flag is set, so it is written exactly once and
+    /// never overwritten by a later (rejected) settlement attempt.
+    fn record_first_settlement(env: &Env, bet_id: &Bytes) {
+        let key = DataKey::FirstSettledLedger(bet_id.clone());
+        if !env.storage().persistent().has(&key) {
+            env.storage()
+                .persistent()
+                .set(&key, &env.ledger().sequence());
+        }
+    }
+
+    /// Returns the ledger sequence number at which `bet_id` was first
+    /// successfully settled (claimed or refunded), or `None` if it has never
+    /// been settled (C-174).
+    pub fn first_settled_ledger(env: Env, bet_id: Bytes) -> Option<u32> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::FirstSettledLedger(bet_id))
     }
 
     /// Called by MarketFactory immediately after contract deployment.
@@ -632,6 +659,7 @@ impl MarketContract {
 
         // Mark claimed BEFORE any transfer (re-entrancy guard).
         env.storage().persistent().set(&DataKey::Claimed(bet_id.clone()), &true);
+        Self::record_first_settlement(&env, &bet_id);
 
         // Transfer payout from Treasury to bettor (issue #1179)
         if payout > 0 {
@@ -724,6 +752,7 @@ impl MarketContract {
 
             // Mark claimed BEFORE any transfer (re-entrancy guard).
             env.storage().persistent().set(&DataKey::Claimed(bet_id.clone()), &true);
+            Self::record_first_settlement(&env, &bet_id);
             total = total
                 .checked_add(pro_rata_payout(bet.amount, net, winning_pool))
                 .ok_or(ContractError::InvalidMarketStatus)?;
@@ -878,6 +907,7 @@ impl MarketContract {
         env.storage()
             .persistent()
             .set(&DataKey::Claimed(bet_id.clone()), &true);
+        Self::record_first_settlement(&env, &bet_id);
 
         // Transfer refund from Treasury to bettor (issue #1180)
         let treasury_addr = market.treasury.clone();
@@ -1759,4 +1789,51 @@ mod tests {
         ctx.client.sweep_dust(&ctx.market_id);
         ctx.client.sweep_dust(&ctx.market_id);
     }
+
+    // ─── C-174: first-settlement ledger tracking ──────────────────────────────
+
+    #[test]
+    fn test_first_settled_ledger_recorded_on_claim_winnings() {
+        let (ctx, bettor, bet_id) = resolved_ctx(Outcome::FighterA);
+
+        // Nothing settled yet.
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), None);
+
+        ctx.env.ledger().with_mut(|li| li.sequence_number = 777);
+        ctx.client.claim_winnings(&bettor, &bet_id);
+
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), Some(777));
+    }
+
+    #[test]
+    fn test_first_settled_ledger_recorded_on_claim_refund() {
+        let ctx = setup();
+        let bettor = Address::generate(&ctx.env);
+        let bet_id = ctx.client.place_bet(&bettor, &BetSide::FighterA, &600);
+        ctx.client.cancel_market(&ctx.admin);
+
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), None);
+
+        ctx.env.ledger().with_mut(|li| li.sequence_number = 42);
+        ctx.client.claim_refund(&bettor, &bet_id);
+
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), Some(42));
+    }
+
+    #[test]
+    fn test_first_settled_ledger_is_not_overwritten_by_later_attempts() {
+        let (ctx, bettor, bet_id) = resolved_ctx(Outcome::FighterA);
+
+        ctx.env.ledger().with_mut(|li| li.sequence_number = 100);
+        ctx.client.claim_winnings(&bettor, &bet_id);
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), Some(100));
+
+        // A second attempt is rejected (AlreadyClaimed) and must not move the
+        // recorded ledger sequence forward.
+        ctx.env.ledger().with_mut(|li| li.sequence_number = 999);
+        let res = ctx.client.try_claim_winnings(&bettor, &bet_id);
+        assert!(res.is_err());
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), Some(100));
+    }
+
 }
