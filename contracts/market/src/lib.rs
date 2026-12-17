@@ -1836,4 +1836,43 @@ mod tests {
         assert_eq!(ctx.client.first_settled_ledger(&bet_id), Some(100));
     }
 
+    // ─── C-177: individual vs batch payout consistency ────────────────────────
+
+    #[test]
+    fn test_claim_all_total_matches_sum_of_individual_claim_winnings() {
+        // Market A: two bettors on the winning side each claim individually.
+        let ctx_a = setup();
+        let bettor1 = Address::generate(&ctx_a.env);
+        let bettor2 = Address::generate(&ctx_a.env);
+        let bet1 = ctx_a.client.place_bet(&bettor1, &BetSide::FighterA, &500);
+        let bet2 = ctx_a.client.place_bet(&bettor2, &BetSide::FighterA, &777);
+        ctx_a.client.place_bet(&Address::generate(&ctx_a.env), &BetSide::FighterB, &300);
+        set_time(&ctx_a.env, BETTING_ENDS_AT);
+        ctx_a.client.lock_market(&ctx_a.oracle);
+        set_time(&ctx_a.env, SCHEDULED_AT);
+        ctx_a.client.resolve_market(&ctx_a.oracle, &Outcome::FighterA);
+
+        let individual_total =
+            ctx_a.client.claim_winnings(&bettor1, &bet1) + ctx_a.client.claim_winnings(&bettor2, &bet2);
+
+        // Market B: identical bets, but bettor2 claims everything they own via
+        // claim_all while bettor1 still claims individually; the two totals
+        // for the whole winning side must agree.
+        let ctx_b = setup();
+        let bettor1_b = Address::generate(&ctx_b.env);
+        let bettor2_b = Address::generate(&ctx_b.env);
+        let bet1_b = ctx_b.client.place_bet(&bettor1_b, &BetSide::FighterA, &500);
+        ctx_b.client.place_bet(&bettor2_b, &BetSide::FighterA, &777);
+        ctx_b.client.place_bet(&Address::generate(&ctx_b.env), &BetSide::FighterB, &300);
+        set_time(&ctx_b.env, BETTING_ENDS_AT);
+        ctx_b.client.lock_market(&ctx_b.oracle);
+        set_time(&ctx_b.env, SCHEDULED_AT);
+        ctx_b.client.resolve_market(&ctx_b.oracle, &Outcome::FighterA);
+
+        let batch_total =
+            ctx_b.client.claim_winnings(&bettor1_b, &bet1_b) + ctx_b.client.claim_all(&bettor2_b);
+
+        assert_eq!(individual_total, batch_total);
+    }
+
 }
