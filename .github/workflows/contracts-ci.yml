@@ -141,3 +141,31 @@ jobs:
         run: |
           echo "::error::ABI specs are out of date. Regenerate contracts/abi/ and commit the changes."
           exit 1
+
+  event-fixture-drift:
+    name: Check canonical event fixture drift
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contracts/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('contracts/**/Cargo.lock') }}
+
+      - name: Compare canonical event fixtures across contract crates
+        working-directory: contracts
+        run: |
+          set -euo pipefail
+          cargo test --release -p shared --test canonical_event_fixtures -- --nocapture
+          cargo test --release --workspace --test canonical_event_fixtures -- --nocapture

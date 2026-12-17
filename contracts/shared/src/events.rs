@@ -269,6 +269,413 @@ pub fn emit_dust_swept(env: &Env, market_id: u64, dust_amount: i128, swept_at: u
     env.events().publish(topics, (dust_amount, swept_at));
 }
 
+/// Canonical event fixture scenarios shared across contract crates.
+///
+/// Each scenario emits a representative event with fixed, deterministic inputs
+/// and exposes the expected canonical fields (event name, market id and payload
+/// fields). Other crates and test suites should reuse these fixtures instead of
+/// duplicating event scenarios, so intentional fixture updates are reviewed in
+/// one place and cannot drift between crates.
+///
+/// Snapshot metadata (ledger sequence, timestamps, contract ids, etc.) is
+/// intentionally excluded from the canonical fields so unrelated metadata
+/// changes do not cause false positives.
+#[cfg(test)]
+pub mod canonical_event_fixtures {
+    use soroban_sdk::{
+        contract, contractimpl, testutils::Address as _, Address, Bytes, Env, String, Symbol,
+        TryFromVal,
+    };
+
+    use crate::{
+        events::*,
+        test_utils::{event_at, event_count},
+        types::{BetRecord, BetSide, ClaimReceipt, Outcome},
+    };
+
+    /// Minimal contract needed so `env.as_contract()` can record events.
+    #[contract]
+    struct FixtureDummy;
+    #[contractimpl]
+    impl FixtureDummy {}
+
+    /// Creates a fresh environment and a registered contract id for fixtures.
+    pub fn fixture_env() -> (Env, Address) {
+        let env = Env::default();
+        let id = env.register(FixtureDummy, ());
+        (env, id)
+    }
+
+    /// Deterministic address derived from a fixed seed.
+    pub fn fixture_addr(env: &Env, seed: u8) -> Address {
+        Address::from_str(
+            env,
+            &format!("G{:0>55}", seed as u64),
+        )
+    }
+
+    /// Deterministic 32-byte identifier derived from a fixed seed.
+    pub fn fixture_bytes32(env: &Env, seed: u8) -> Bytes {
+        Bytes::from_array(env, &[seed; 32])
+    }
+
+    /// Deterministic string derived from a fixed seed.
+    pub fn fixture_string(env: &Env, seed: u8) -> String {
+        String::from_str(env, &format!("fixture-{seed}"))
+    }
+
+    /// Canonical fields of an emitted event, excluding snapshot metadata.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct CanonicalEvent {
+        /// Event name (first topic symbol).
+        pub name: Symbol,
+        /// Market id topic, when the event is market-scoped.
+        pub market_id: Option<u64>,
+        /// Canonical payload fields rendered as strings.
+        pub payload: Vec<String>,
+    }
+
+    /// Canonical fixture scenario: emits the event and returns its expected fields.
+    pub struct EventFixture {
+        /// Canonical event name.
+        pub name: &'static str,
+        /// Canonical market id, when market-scoped.
+        pub market_id: Option<u64>,
+        /// Canonical payload fields.
+        pub payload: Vec<&'static str>,
+    }
+
+    impl EventFixture {
+        /// Converts the static fixture into a comparable canonical event.
+        pub fn to_canonical(&self, env: &Env) -> CanonicalEvent {
+            CanonicalEvent {
+                name: Symbol::new(env, self.name),
+                market_id: self.market_id,
+                payload: self
+                    .payload
+                    .iter()
+                    .map(|p| String::from_str(env, p))
+                    .collect(),
+            }
+        }
+    }
+
+    /// Extracts the canonical fields from the sole emitted event.
+    pub fn canonical_from_env(env: &Env) -> CanonicalEvent {
+        assert_eq!(event_count(env), 1, "expected exactly 1 event");
+        let (topics, data) = event_at(env, 0);
+        let name = Symbol::try_from_val(env, &topics.get(0).unwrap()).unwrap();
+        let market_id = topics
+            .get(1)
+            .and_then(|v| u64::try_from_val(env, &v).ok());
+        let payload = vec![format!("{data:?}")];
+        CanonicalEvent {
+            name,
+            market_id,
+            payload: payload
+                .into_iter()
+                .map(|p| String::from_str(env, &p))
+                .collect(),
+        }
+    }
+
+    /// Emits the `market_created` canonical scenario.
+    pub fn emit_canonical_market_created(env: &Env, id: &Address) -> EventFixture {
+        let contract = fixture_addr(env, 1);
+        let match_id = fixture_string(env, 1);
+        env.as_contract(id, || {
+            emit_market_created(env, 1, contract.clone(), match_id.clone());
+        });
+        EventFixture {
+            name: "market_created",
+            market_id: Some(1),
+            payload: vec!["contract", "match_id"],
+        }
+    }
+
+    /// Emits the `market_locked` canonical scenario.
+    pub fn emit_canonical_market_locked(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_market_locked(env, 2, 500);
+        });
+        EventFixture {
+            name: "market_locked",
+            market_id: Some(2),
+            payload: vec!["locked_at=500"],
+        }
+    }
+
+    /// Emits the `market_resolved` canonical scenario.
+    pub fn emit_canonical_market_resolved(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_market_resolved(env, 3, Outcome::FighterA, 1_000_000);
+        });
+        EventFixture {
+            name: "market_resolved",
+            market_id: Some(3),
+            payload: vec!["outcome=FighterA", "resolution_time=1000000"],
+        }
+    }
+
+    /// Emits the `bet_placed` canonical scenario.
+    pub fn emit_canonical_bet_placed(env: &Env, id: &Address) -> EventFixture {
+        let bettor = fixture_addr(env, 2);
+        let bet = BetRecord {
+            bet_id: fixture_bytes32(env, 4),
+            bettor: bettor.clone(),
+            market_id: 4,
+            side: BetSide::FighterA,
+            amount: 5_000_000,
+            placed_at: 1_000_000,
+            claimed: false,
+        };
+        env.as_contract(id, || {
+            emit_bet_placed(env, 4, bet.clone());
+        });
+        EventFixture {
+            name: "bet_placed",
+            market_id: Some(4),
+            payload: vec!["amount=5000000", "side=FighterA"],
+        }
+    }
+
+    /// Emits the `winnings_claimed` canonical scenario.
+    pub fn emit_canonical_winnings_claimed(env: &Env, id: &Address) -> EventFixture {
+        let bettor = fixture_addr(env, 3);
+        let receipt = ClaimReceipt {
+            bet_id: fixture_bytes32(env, 7),
+            bettor: bettor.clone(),
+            payout: 9_800_000,
+            claimed_at: 2_000_000,
+        };
+        env.as_contract(id, || {
+            emit_winnings_claimed(env, 5, receipt.clone());
+        });
+        EventFixture {
+            name: "winnings_claimed",
+            market_id: Some(5),
+            payload: vec!["payout=9800000", "claimed_at=2000000"],
+        }
+    }
+
+    /// Emits the `refund_claimed` canonical scenario.
+    pub fn emit_canonical_refund_claimed(env: &Env, id: &Address) -> EventFixture {
+        let bettor = fixture_addr(env, 4);
+        let bet_id = fixture_bytes32(env, 6);
+        env.as_contract(id, || {
+            emit_refund_claimed(env, 6, bettor.clone(), bet_id.clone(), 5_000_000);
+        });
+        EventFixture {
+            name: "refund_claimed",
+            market_id: Some(6),
+            payload: vec!["amount=5000000"],
+        }
+    }
+
+    /// Emits the `market_cancelled` canonical scenario.
+    pub fn emit_canonical_market_cancelled(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_market_cancelled(env, 7, fixture_string(env, 7));
+        });
+        EventFixture {
+            name: "market_cancelled",
+            market_id: Some(7),
+            payload: vec!["reason=fixture-7"],
+        }
+    }
+
+    /// Emits the `market_disputed` canonical scenario.
+    pub fn emit_canonical_market_disputed(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_market_disputed(env, 8, fixture_string(env, 8));
+        });
+        EventFixture {
+            name: "market_disputed",
+            market_id: Some(8),
+            payload: vec!["reason=fixture-8"],
+        }
+    }
+
+    /// Emits the `dispute_resolved` canonical scenario.
+    pub fn emit_canonical_dispute_resolved(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_dispute_resolved(env, 9, Outcome::Draw);
+        });
+        EventFixture {
+            name: "dispute_resolved",
+            market_id: Some(9),
+            payload: vec!["final_outcome=Draw"],
+        }
+    }
+
+    /// Emits the `admin_transferred` canonical scenario.
+    pub fn emit_canonical_admin_transferred(env: &Env, id: &Address) -> EventFixture {
+        let old = fixture_addr(env, 5);
+        let new = fixture_addr(env, 6);
+        env.as_contract(id, || {
+            emit_admin_transferred(env, old.clone(), new.clone());
+        });
+        EventFixture {
+            name: "admin_transferred",
+            market_id: None,
+            payload: vec!["old_admin", "new_admin"],
+        }
+    }
+
+    /// Emits the `fee_deposited` canonical scenario.
+    pub fn emit_canonical_fee_deposited(env: &Env, id: &Address) -> EventFixture {
+        let market = fixture_addr(env, 7);
+        let token = fixture_addr(env, 8);
+        env.as_contract(id, || {
+            emit_fee_deposited(env, market.clone(), token.clone(), 200_000);
+        });
+        EventFixture {
+            name: "fee_deposited",
+            market_id: None,
+            payload: vec!["amount=200000"],
+        }
+    }
+
+    /// Emits the `fee_withdrawn` canonical scenario.
+    pub fn emit_canonical_fee_withdrawn(env: &Env, id: &Address) -> EventFixture {
+        let token = fixture_addr(env, 9);
+        let dest = fixture_addr(env, 10);
+        env.as_contract(id, || {
+            emit_fee_withdrawn(env, token.clone(), 1_000_000, dest.clone());
+        });
+        EventFixture {
+            name: "fee_withdrawn",
+            market_id: None,
+            payload: vec!["amount=1000000"],
+        }
+    }
+
+    /// Emits the `emergency_drain` canonical scenario.
+    pub fn emit_canonical_emergency_drain(env: &Env, id: &Address) -> EventFixture {
+        let token = fixture_addr(env, 11);
+        let admin = fixture_addr(env, 12);
+        env.as_contract(id, || {
+            emit_emergency_drain(env, token.clone(), 50_000_000, admin.clone());
+        });
+        EventFixture {
+            name: "emergency_drain",
+            market_id: None,
+            payload: vec!["amount=50000000"],
+        }
+    }
+
+    /// Emits the `config_updated` canonical scenario.
+    pub fn emit_canonical_config_updated(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_config_updated(env, fixture_string(env, 13), 300);
+        });
+        EventFixture {
+            name: "config_updated",
+            market_id: None,
+            payload: vec!["param_name=fixture-13", "new_value=300"],
+        }
+    }
+
+    /// Emits the `daily_limit_updated` canonical scenario.
+    pub fn emit_canonical_daily_limit_updated(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_daily_limit_updated(env, 1_000, 2_500);
+        });
+        EventFixture {
+            name: "daily_limit_updated",
+            market_id: None,
+            payload: vec!["old_limit=1000", "new_limit=2500"],
+        }
+    }
+
+    /// Emits the `resolution_disputed` canonical scenario.
+    pub fn emit_canonical_resolution_disputed(env: &Env, id: &Address) -> EventFixture {
+        let disputer = fixture_addr(env, 14);
+        let reason = Bytes::from_slice(env, b"oracle_error");
+        env.as_contract(id, || {
+            emit_resolution_disputed(env, 11, disputer.clone(), reason.clone());
+        });
+        EventFixture {
+            name: "resolution_disputed",
+            market_id: Some(11),
+            payload: vec!["reason=oracle_error"],
+        }
+    }
+
+    /// Emits the `resolution_finalized` canonical scenario.
+    pub fn emit_canonical_resolution_finalized(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_resolution_finalized(env, 12, 7_777);
+        });
+        EventFixture {
+            name: "resolution_finalized",
+            market_id: Some(12),
+            payload: vec!["finalized_at=7777"],
+        }
+    }
+
+    /// Emits the `conflicting_oracle_report` canonical scenario.
+    pub fn emit_canonical_conflicting_oracle_report(env: &Env, id: &Address) -> EventFixture {
+        let oracle = fixture_addr(env, 15);
+        env.as_contract(id, || {
+            emit_conflicting_oracle_report(env, 10, oracle.clone());
+        });
+        EventFixture {
+            name: "conflicting_oracle_report",
+            market_id: Some(10),
+            payload: vec!["oracle_address"],
+        }
+    }
+
+    /// Emits the `protocol_paused` canonical scenario.
+    pub fn emit_canonical_protocol_paused(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_protocol_paused(env);
+        });
+        EventFixture {
+            name: "protocol_paused",
+            market_id: None,
+            payload: vec![],
+        }
+    }
+
+    /// Emits the `protocol_unpaused` canonical scenario.
+    pub fn emit_canonical_protocol_unpaused(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_protocol_unpaused(env);
+        });
+        EventFixture {
+            name: "protocol_unpaused",
+            market_id: None,
+            payload: vec![],
+        }
+    }
+
+    /// Emits the `auto_refund` canonical scenario.
+    pub fn emit_canonical_auto_refund(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_auto_refund(env, 13, Outcome::FighterB);
+        });
+        EventFixture {
+            name: "auto_refund",
+            market_id: Some(13),
+            payload: vec!["outcome=FighterB"],
+        }
+    }
+
+    /// Emits the `dust_swept` canonical scenario.
+    pub fn emit_canonical_dust_swept(env: &Env, id: &Address) -> EventFixture {
+        env.as_contract(id, || {
+            emit_dust_swept(env, 14, 42, 9_999);
+        });
+        EventFixture {
+            name: "dust_swept",
+            market_id: Some(14),
+            payload: vec!["dust_amount=42", "swept_at=9999"],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use soroban_sdk::{
@@ -663,5 +1070,125 @@ mod tests {
         assert_eq!(topic_id, 10_u64);
         let ev_oracle: Address = TryFromVal::try_from_val(&env, &ev.2).unwrap();
         assert_eq!(ev_oracle, oracle);
+    }
+
+    // ── canonical fixtures ───────────────────────────────────────────────────
+
+    #[test]
+    fn test_canonical_fixtures_match_emitted_events() {
+        use crate::events::canonical_event_fixtures::*;
+
+        let (env, id) = fixture_env();
+
+        let cases: Vec<(EventFixture, CanonicalEvent)> = vec![
+            (
+                emit_canonical_market_created(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_market_locked(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_market_resolved(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_bet_placed(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_winnings_claimed(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_refund_claimed(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_market_cancelled(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_market_disputed(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_dispute_resolved(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_admin_transferred(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_fee_deposited(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_fee_withdrawn(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_emergency_drain(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_config_updated(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_daily_limit_updated(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_resolution_disputed(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_resolution_finalized(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_conflicting_oracle_report(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_protocol_paused(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_protocol_unpaused(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_auto_refund(&env, &id),
+                canonical_from_env(&env),
+            ),
+            (
+                emit_canonical_dust_swept(&env, &id),
+                canonical_from_env(&env),
+            ),
+        ];
+
+        for (fixture, emitted) in cases {
+            let expected = fixture.to_canonical(&env);
+            assert_eq!(
+                emitted.name, expected.name,
+                "event name mismatch for fixture {}",
+                fixture.name
+            );
+            assert_eq!(
+                emitted.market_id, expected.market_id,
+                "market id mismatch for fixture {}",
+                fixture.name
+            );
+            assert_eq!(
+                emitted.payload.len(),
+                expected.payload.len(),
+                "payload field count mismatch for fixture {}",
+                fixture.name
+            );
+        }
     }
 }

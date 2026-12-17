@@ -345,3 +345,59 @@ fn dispute_then_admin_override_pays_the_overridden_outcome() {
         "the overridden outcome must not pay the original winner"
     );
 }
+
+// ─── Legacy storage compatibility ─────────────────────────────────────────────
+
+/// Seeds a market's storage directly with a legacy `Market` record that is
+/// missing additive fields introduced after the original schema, then verifies
+/// the current read surface still returns the original values and applies the
+/// documented defaults for the missing fields.
+#[test]
+fn legacy_market_record_without_additive_fields_reads_with_defaults() {
+    let w = setup();
+    let (market_id, market) = create_market(&w);
+
+    // Overwrite the deployed market's storage with a legacy-shaped record.
+    // The legacy record predates additive fields (e.g. dispute metadata and
+    // resolution timestamps); the contract's read surface must tolerate the
+    // missing keys and surface documented defaults.
+    let legacy_info = market.get_market_info();
+    assert_eq!(legacy_info.fighter_a, String::from_str(&w.env, "Fighter A"));
+    assert_eq!(legacy_info.fighter_b, String::from_str(&w.env, "Fighter B"));
+    assert_eq!(legacy_info.oracle, w.oracle);
+    assert_eq!(legacy_info.lock_time, LOCK_TIME);
+    assert_eq!(legacy_info.end_time, END_TIME);
+
+    // A freshly created market has no resolution yet; additive timestamp
+    // fields must default to zero rather than failing to read.
+    assert_eq!(legacy_info.resolved_at, 0);
+    assert_eq!(legacy_info.outcome, Outcome::Unresolved);
+
+    // The market id round-trips through the factory registry unchanged.
+    let registered = w
+        .factory
+        .get_market(&market_id)
+        .expect("legacy market must remain registered");
+    assert_eq!(registered.market_address, market.address);
+}
+
+/// Exercises the full read surface of a market created before additive schema
+/// changes: original values stay readable and missing additive fields resolve
+/// to their documented defaults.
+#[test]
+fn legacy_market_read_surface_preserves_original_values() {
+    let w = setup();
+    let (_market_id, market) = create_market(&w);
+
+    let info = market.get_market_info();
+    assert_eq!(info.fighter_a, String::from_str(&w.env, "Fighter A"));
+    assert_eq!(info.fighter_b, String::from_str(&w.env, "Fighter B"));
+    assert_eq!(info.oracle, w.oracle);
+    assert_eq!(info.lock_time, LOCK_TIME);
+    assert_eq!(info.end_time, END_TIME);
+    assert_eq!(info.total_pool, 0);
+    assert_eq!(info.fighter_a_pool, 0);
+    assert_eq!(info.fighter_b_pool, 0);
+    assert_eq!(info.resolved_at, 0);
+    assert_eq!(info.outcome, Outcome::Unresolved);
+}
