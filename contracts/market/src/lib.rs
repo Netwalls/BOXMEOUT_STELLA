@@ -6,7 +6,10 @@ use shared::{events, errors::ContractError, market_id_to_u64};
 use soroban_sdk::{
     contract, contractimpl, contracttype, Address, Bytes, Env, IntoVal, String, Symbol, Vec,
 };
-use types::{Bet, BetSide, Fighter, Market, MarketStatus, Outcome, ProtocolConfig, SettledOutcome};
+use types::{
+    Bet, BetSide, Fighter, Market, MarketStatus, Outcome, ProtocolConfig, RefundEligibility,
+    SettledOutcome,
+};
 
 // ─── STORAGE KEYS ─────────────────────────────────────────────────────────────
 // DataKey::MarketInfo     -> Market
@@ -896,6 +899,50 @@ impl MarketContract {
         events::emit_refund_claimed(&env, market_id_to_u64(&market.market_id), bettor, bet_id, bet.amount);
 
         Ok(bet.amount)
+    }
+
+    /// Read-only reason explaining why `bet_id` is, or is not, currently
+    /// refund-eligible (C-173).
+    ///
+    /// Mirrors the eligibility checks performed by `claim_refund` without
+    /// requiring authorization or mutating storage, so UIs can decide
+    /// whether to show a refund action before the bettor signs anything.
+    ///
+    /// # Returns
+    ///
+    /// - `RefundEligibility::NotFound` if `bet_id` does not exist.
+    /// - `RefundEligibility::NotCancelled` if the market status is not
+    ///   `Cancelled` and the outcome is not `NoContest`.
+    /// - `RefundEligibility::AlreadyRefunded` if the bet has already been
+    ///   claimed/refunded.
+    /// - `RefundEligibility::Eligible` otherwise.
+    pub fn refund_eligibility(env: Env, bet_id: Bytes) -> RefundEligibility {
+        let bet: Bet = match env.storage().persistent().get(&DataKey::Bet(bet_id.clone())) {
+            Some(b) => b,
+            None => return RefundEligibility::NotFound,
+        };
+        let _ = bet; // existence check only; ownership is not required for a read-only view
+
+        let market = Self::read_market(&env);
+        let is_eligible_status = match market.status {
+            MarketStatus::Cancelled => true,
+            MarketStatus::Resolved => market.outcome == SettledOutcome::NoContest,
+            _ => false,
+        };
+        if !is_eligible_status {
+            return RefundEligibility::NotCancelled;
+        }
+
+        let already_claimed: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Claimed(bet_id))
+            .unwrap_or(false);
+        if already_claimed {
+            return RefundEligibility::AlreadyRefunded;
+        }
+
+        RefundEligibility::Eligible
     }
 
 
