@@ -42,12 +42,16 @@ model Category {
   name      String
   slug      String    @unique
   iconUrl   String?
+  // B-199 (#1752): explicit admin-defined display order. Defaults to 0 so
+  // existing rows sort stably by (order, id) until an admin reorders them.
+  order     Int       @default(0)
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
   deletedAt DateTime?
   markets   Market[]
 
   @@index([deletedAt])
+  @@index([order])
 }
 
 model Market {
