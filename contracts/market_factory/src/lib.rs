@@ -151,6 +151,27 @@ impl MarketFactory {
     }
 
     /// Returns the stored protocol configuration.
+    ///
+    /// #1762: Configuration propagation to existing markets.
+    /// `ProtocolConfig` (fee bp, min/max bet, dispute window, bet token,
+    /// fee collector) is only ever written here during `initialize` — there
+    /// is currently no admin entrypoint that mutates `CONFIG_KEY` after
+    /// init. Each call to `create_market` reads this stored config and
+    /// copies the relevant fields (fee bp, fee collector, dispute window,
+    /// bet token) into the new Market contract's own `initialize` call as
+    /// plain constructor arguments. From that point on the values live
+    /// inside the deployed Market's own storage, independent of the
+    /// factory's `CONFIG_KEY`.
+    ///
+    /// Practical effect: since there is no live config setter, factory
+    /// config cannot currently change post-init, so no propagation gap
+    /// exists in practice. If a future admin-facing config setter is added
+    /// here, it will NOT automatically affect already-deployed markets —
+    /// each Market snapshots its config at creation time and would need an
+    /// explicit per-market update call (if one exists) to pick up new
+    /// values. `upgrade_market_wasm` is similarly forward-only: it swaps
+    /// the wasm hash used for markets deployed *after* the call and never
+    /// touches already-running Market instances (see its own doc comment).
     fn get_config_internal(env: &Env) -> Result<ProtocolConfig, ContractError> {
         env.storage()
             .persistent()
