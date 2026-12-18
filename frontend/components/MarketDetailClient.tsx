@@ -1,4 +1,5 @@
 "use client";
+"use client";
 import { useState, useCallback } from "react";
 import dynamic from "next/dynamic";
 import { useMarket } from "@/hooks/useMarket";
@@ -16,6 +17,7 @@ import { LoadingSkeleton } from "@/components/LoadingSkeleton";
 import { ResolutionTimeline } from "@/components/ResolutionTimeline";
 import { getResolutionStage } from "@/lib/resolution";
 import { truncateAddress, stellarExpertContractUrl } from "@/lib/stellar";
+import { downloadIcsEvent } from "@/lib/ics";
 
 // recharts is only needed on this page; keep it out of the shared bundle
 const OutcomeChart = dynamic(
@@ -45,6 +47,62 @@ function BetHistoryRow({ bet }: { bet: Bet }): JSX.Element {
       <td className="py-2 pr-4 text-white">{xlm} XLM</td>
       <td className="py-2 text-gray-400 text-xs">{new Date(bet.placedAt).toLocaleString()}</td>
     </tr>
+  );
+}
+
+interface AddToCalendarButtonProps {
+  market: Market;
+  /** Canonical URL for this market page. */
+  marketUrl: string;
+}
+
+/**
+ * Renders an "Add to Calendar" button that generates and downloads a `.ics`
+ * file containing the scheduled fight start time, title, and market URL.
+ *
+ * Hidden when `scheduledAt` is absent or not a valid date, so it never appears
+ * on markets without scheduling data.
+ */
+function AddToCalendarButton({ market, marketUrl }: AddToCalendarButtonProps): JSX.Element | null {
+  const title = `${market.fighterA.name} vs ${market.fighterB.name}`;
+
+  // Hide when scheduling data is unavailable or invalid
+  if (!market.scheduledAt) return null;
+  const scheduledDate = new Date(market.scheduledAt);
+  if (isNaN(scheduledDate.getTime())) return null;
+
+  const handleDownload = () => {
+    downloadIcsEvent({
+      title,
+      startUtc: market.scheduledAt,
+      url: marketUrl,
+    });
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleDownload}
+      aria-label={`Add ${title} to calendar`}
+      className="flex items-center gap-1.5 rounded-lg border border-gray-600 bg-gray-800 px-3 py-1.5 text-xs font-medium text-gray-300 hover:border-gray-400 hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900"
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        className="h-3.5 w-3.5"
+        fill="none"
+        viewBox="0 0 24 24"
+        stroke="currentColor"
+        strokeWidth={2}
+        aria-hidden="true"
+      >
+        <path
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
+        />
+      </svg>
+      Add to Calendar
+    </button>
   );
 }
 
@@ -186,6 +244,14 @@ export function MarketDetailClient({
           </svg>
           Share
         </button>
+        <AddToCalendarButton
+          market={m}
+          marketUrl={
+            typeof window !== "undefined"
+              ? window.location.href
+              : `${process.env.NEXT_PUBLIC_SITE_URL ?? ""}/markets/${marketId}`
+          }
+        />
       </div>
 
       {/* Contract */}
