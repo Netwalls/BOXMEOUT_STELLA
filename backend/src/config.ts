@@ -27,9 +27,7 @@ const configSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3001),
 
   /** Application environment: development | production | test */
-  NODE_ENV: z
-    .enum(["development", "production", "test"])
-    .default("development"),
+  NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
 
   /**
    * Express `trust proxy` setting. Controls how `req.ip` is derived when the
@@ -125,6 +123,18 @@ const configSchema = z.object({
    * deletes them. Unprocessed rows are never pruned.
    */
   EVENT_LOG_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
+
+  /**
+   * B-190 (#1743): Days to keep a notification after it was read. Unread
+   * notifications are never removed by this rule.
+   */
+  READ_NOTIFICATION_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
+
+  /** B-190: Rows deleted per statement when pruning read notifications */
+  NOTIFICATION_PRUNE_BATCH_SIZE: z.coerce.number().int().positive().default(1000),
+
+  /** B-190: Max delete statements per retention run (bounds a single run) */
+  NOTIFICATION_PRUNE_MAX_BATCHES: z.coerce.number().int().positive().default(50),
 
   /**
    * #1583: Behaviour when the rate limiter cannot reach Redis.
