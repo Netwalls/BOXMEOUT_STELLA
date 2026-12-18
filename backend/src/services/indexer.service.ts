@@ -14,6 +14,7 @@ import {
 } from "../metrics";
 import { checkpointLedgerForPage } from "./indexer.checkpoint";
 import { getRpcServer } from "../lib/soroban";
+import { db } from "../db";
 
 /** Maximum events returned by one getEvents call. */
 const EVENTS_PAGE_LIMIT = 100;
@@ -110,7 +111,7 @@ const MARKET_MUTATING_EVENTS = new Set<string>([
  */
 async function invalidateMarketCacheForEvent(
   canonicalType: string,
-  marketId: string | undefined,
+  marketId: string | undefined
 ): Promise<void> {
   if (!MARKET_MUTATING_EVENTS.has(canonicalType)) return;
   try {
@@ -336,7 +337,11 @@ export async function saveLastIndexedLedger(ledger: number): Promise<void> {
  * Idempotency guarantee: each event is skipped if its EventLog row already has
  * a non-null processedAt, so retries are safe.
  */
-export async function processLedger(data: LedgerData): Promise<void> {
+export async function processLedger(
+  data: LedgerData,
+  options: { updateCheckpoint?: boolean } = {}
+): Promise<void> {
+  const updateCheckpoint = options.updateCheckpoint ?? true;
   await db.$transaction(async (tx) => {
     for (const event of data.events) {
       const existing = await tx.eventLog.findUnique({ where: { txHash: event.txHash } });
@@ -367,6 +372,8 @@ export async function processLedger(data: LedgerData): Promise<void> {
       }
     }
 
+    // B-172: backfills replay older ledgers and must not move the live cursor.
+    if (!updateCheckpoint) return;
     await tx.indexerState.upsert({
       where: { id: 1 },
       update: { lastLedger: data.sequence },
@@ -433,4 +440,196 @@ async function handleEvent(event: SorobanEvent, tx: PrismaClient): Promise<void>
   }
 
   publishMarketEvent(canonicalType, event.body);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// B-172 (#1725) — Backfills with a dry-run plan
+//
+// A backfill replays a bounded ledger range through processLedger without
+// touching the live cursor. With dryRun the range is only inspected: the
+// plan reports the network, the requested and effective ledger range, the
+// provider's retained history and the supported event classes, and nothing
+// is written (no EventLog rows, no projections, no checkpoint).
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface BackfillRequest {
+  fromLedger: number;
+  toLedger: number;
+  dryRun?: boolean;
+}
+
+/**
+ * - empty:          the range holds no ledgers (from > to)
+ * - out_of_history: no part of the range is inside the provider's history
+ * - partial:        only part of the range is inside the provider's history
+ * - ready:          the whole range can be read from the provider
+ */
+export type BackfillRangeStatus = "empty" | "out_of_history" | "partial" | "ready";
+
+export interface BackfillPlan {
+  dryRun: boolean;
+  network: string;
+  requested: { fromLedger: number; toLedger: number; ledgerCount: number };
+  /** The part of the requested range the provider can serve, or null. */
+  effective: { fromLedger: number; toLedger: number; ledgerCount: number } | null;
+  providerHistory: { oldestLedger: number | null; latestLedger: number };
+  status: BackfillRangeStatus;
+  /** Canonical event classes the indexer projects. Others are stored only. */
+  supportedEventClasses: string[];
+}
+
+export interface BackfillResult extends BackfillPlan {
+  ledgersProcessed: number;
+  eventsProcessed: number;
+}
+
+/** Provider history window: oldest/latest ledger the RPC can still serve. */
+export async function getProviderHistory(): Promise<{
+  oldestLedger: number | null;
+  latestLedger: number;
+}> {
+  const server = getRpcServer();
+  const latest = await observeSorobanRpc("getLatestLedger", () => server.getLatestLedger());
+  let oldestLedger: number | null = null;
+  try {
+    // Newer RPCs report the retained window on getHealth; older ones do not.
+    const health = (await observeSorobanRpc("getHealth", () => server.getHealth())) as unknown as {
+      oldestLedger?: number;
+      ledgerRetentionWindow?: number;
+    };
+    if (typeof health.oldestLedger === "number") {
+      oldestLedger = health.oldestLedger;
+    } else if (typeof health.ledgerRetentionWindow === "number") {
+      oldestLedger = Math.max(1, latest.sequence - health.ledgerRetentionWindow + 1);
+    }
+  } catch (err) {
+    logger.warn({ err }, "getHealth failed; provider history lower bound unknown");
+  }
+  return { oldestLedger, latestLedger: latest.sequence };
+}
+
+/** Distinct canonical event classes the indexer routes to a handler or logs. */
+export function supportedEventClasses(): string[] {
+  return [...new Set(Object.values(CONTRACT_TOPIC_MAP))].sort();
+}
+
+function stellarNetworkName(): string {
+  return process.env.STELLAR_NETWORK === "mainnet" ? "mainnet" : "testnet";
+}
+
+function assertValidBackfillRange({ fromLedger, toLedger }: BackfillRequest): void {
+  if (!Number.isSafeInteger(fromLedger) || !Number.isSafeInteger(toLedger) || fromLedger < 1) {
+    throw Object.assign(new Error("fromLedger and toLedger must be positive integers"), {
+      code: "INVALID_RANGE",
+    });
+  }
+}
+
+/**
+ * Pure planner: clamps the requested range to the provider's history.
+ * Validates input shape; never performs I/O.
+ */
+export function planBackfill(
+  request: BackfillRequest,
+  history: { oldestLedger: number | null; latestLedger: number },
+  network: string = stellarNetworkName()
+): BackfillPlan {
+  assertValidBackfillRange(request);
+  const { fromLedger, toLedger } = request;
+
+  const requestedCount = Math.max(0, toLedger - fromLedger + 1);
+  const base = {
+    dryRun: !!request.dryRun,
+    network,
+    requested: { fromLedger, toLedger, ledgerCount: requestedCount },
+    providerHistory: history,
+    supportedEventClasses: supportedEventClasses(),
+  };
+
+  if (requestedCount === 0) {
+    return { ...base, effective: null, status: "empty" };
+  }
+
+  const lower = Math.max(fromLedger, history.oldestLedger ?? fromLedger);
+  const upper = Math.min(toLedger, history.latestLedger);
+  if (lower > upper) {
+    return { ...base, effective: null, status: "out_of_history" };
+  }
+
+  const effective = { fromLedger: lower, toLedger: upper, ledgerCount: upper - lower + 1 };
+  const status: BackfillRangeStatus =
+    effective.ledgerCount === requestedCount ? "ready" : "partial";
+  return { ...base, effective, status };
+}
+
+/**
+ * Plans and, unless dryRun is set, runs a backfill over [fromLedger, toLedger].
+ * A dry run only reads the provider's history bounds: it fetches no events
+ * and writes nothing. A real run replays events through processLedger with
+ * the live checkpoint left untouched.
+ */
+export async function runBackfill(request: BackfillRequest): Promise<BackfillResult> {
+  assertValidBackfillRange(request);
+  const history = await getProviderHistory();
+  const plan = planBackfill(request, history);
+  const result: BackfillResult = { ...plan, ledgersProcessed: 0, eventsProcessed: 0 };
+
+  logger.info(
+    {
+      status: plan.status,
+      requested: plan.requested,
+      effective: plan.effective,
+      dryRun: plan.dryRun,
+    },
+    "Backfill planned"
+  );
+
+  if (plan.dryRun || !plan.effective) return result;
+
+  const server = getRpcServer();
+  const { fromLedger, toLedger } = plan.effective;
+  let startLedger = fromLedger;
+
+  while (startLedger <= toLedger) {
+    const page = await observeSorobanRpc("getEvents", () =>
+      server.getEvents({ startLedger, filters: [], limit: EVENTS_PAGE_LIMIT })
+    );
+
+    const byLedger = new Map<number, SorobanEvent[]>();
+    for (const raw of page.events) {
+      if (raw.ledger > toLedger) continue;
+      if (!byLedger.has(raw.ledger)) byLedger.set(raw.ledger, []);
+      byLedger.get(raw.ledger)!.push({
+        type: raw.type,
+        contractId: raw.contractId as unknown as string,
+        ledger: raw.ledger,
+        ledgerClosedAt: raw.ledgerClosedAt,
+        body: raw.value as unknown as Record<string, unknown>,
+        txHash: raw.txHash,
+      });
+    }
+
+    const ledgers = [...byLedger.entries()].sort((a, b) => a[0] - b[0]);
+    for (const [sequence, events] of ledgers) {
+      await processLedger(
+        { sequence, closedAt: events[0].ledgerClosedAt, events },
+        { updateCheckpoint: false }
+      );
+      result.ledgersProcessed += 1;
+      result.eventsProcessed += events.length;
+    }
+
+    const lastSeen = page.events.length ? page.events[page.events.length - 1].ledger : null;
+    if (page.events.length < EVENTS_PAGE_LIMIT || lastSeen === null || lastSeen > toLedger) break;
+    // A full page may stop mid-ledger; re-reading that ledger is safe because
+    // processLedger skips events whose EventLog row is already processed. If
+    // one ledger alone fills a page, step past it to guarantee progress.
+    startLedger = lastSeen === startLedger ? lastSeen + 1 : lastSeen;
+  }
+
+  logger.info(
+    { ledgersProcessed: result.ledgersProcessed, eventsProcessed: result.eventsProcessed },
+    "Backfill finished"
+  );
+  return result;
 }

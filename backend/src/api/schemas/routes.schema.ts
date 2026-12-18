@@ -18,6 +18,7 @@ export const marketIdParams = z.object({ marketId: idString });
 // ── Users / bets (read) ──────────────────────────────────────────────────────
 export const userBetsQuery = cursorQuerySchema;
 export const pagedQuery = pageQuerySchema;
+export const cursorPagedQuery = cursorQuerySchema;
 
 export const payoutEstimateQuery = z.object({
   market_id: idString,

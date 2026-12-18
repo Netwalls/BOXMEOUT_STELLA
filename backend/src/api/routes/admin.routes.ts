@@ -10,8 +10,12 @@ import {
   deleteOracleHandler,
 } from "../controllers/oracle.controller";
 import { getAuditLogsHandler } from "../controllers/audit.controller";
-import { getMaintenanceHandler, setMaintenanceHandler } from "../controllers/maintenance.controller";
+import {
+  getMaintenanceHandler,
+  setMaintenanceHandler,
+} from "../controllers/maintenance.controller";
 import { reconcileMarketHandler } from "../controllers/market-reconciliation.controller";
+import { getResolutionLifecycleHandler } from "../controllers/resolutionLifecycle.controller";
 import * as oracleService from "../../services/oracle.service";
 import { logger } from "../../logger";
 import { ok, fail } from "../response";
@@ -33,6 +37,7 @@ import { validate } from "../middleware/validate";
 import {
   auditLogsQuery,
   createOracleBody,
+  cursorPagedQuery,
   idParams,
   pagedQuery,
   updateOracleBody,
@@ -93,24 +98,45 @@ router.get("/markets/:id/oracle-reports", async (req, res) => {
   }
 });
 
+// B-175 (#1728): read-only lifecycle history of a market's resolution job.
+router.get(
+  "/markets/:id/resolution-lifecycle",
+  validate({ params: idParams, query: cursorPagedQuery }),
+  getResolutionLifecycleHandler
+);
+
 // Oracle address management (Issue #455)
 router.get("/oracles", getAllOraclesHandler);
-router.post("/oracles", oracleWriteLimiter, validate({ body: createOracleBody }), createOracleHandler);
+router.post(
+  "/oracles",
+  oracleWriteLimiter,
+  validate({ body: createOracleBody }),
+  createOracleHandler
+);
 router.patch(
   "/oracles/:id",
   oracleWriteLimiter,
   validate({ params: idParams, body: updateOracleBody }),
-  updateOracleHandler,
+  updateOracleHandler
 );
-router.delete("/oracles/:id", oracleWriteLimiter, validate({ params: idParams }), deleteOracleHandler);
+router.delete(
+  "/oracles/:id",
+  oracleWriteLimiter,
+  validate({ params: idParams }),
+  deleteOracleHandler
+);
 
 // Oracle result submission jobs (Issue #1257)
-router.get("/oracle-submissions/failed", validate({ query: pagedQuery }), getFailedSubmissionsHandler);
+router.get(
+  "/oracle-submissions/failed",
+  validate({ query: pagedQuery }),
+  getFailedSubmissionsHandler
+);
 router.post(
   "/oracle-submissions/:id/retry",
   oracleSubmissionLimiter,
   validate({ params: idParams }),
-  retryFailedSubmissionHandler,
+  retryFailedSubmissionHandler
 );
 
 // Outbound webhook endpoints (#1581). Secrets are shown once, on create.
