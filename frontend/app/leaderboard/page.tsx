@@ -7,6 +7,16 @@ import { fetchLeaderboard, LeaderboardEntry, LeaderboardPeriod } from "@/lib/api
 import { truncateAddress } from "@/lib/stellar";
 import { LoadingSkeleton } from "@/components/LoadingSkeleton";
 import { CopyButton } from "@/components/CopyButton";
+import {
+  RANKING_BASIS,
+  annotateTies,
+  describeStanding,
+  formatPeriodRange,
+  formatRangeDate,
+  getPeriodRange,
+  ordinal,
+  RankedRow,
+} from "@/lib/leaderboard";
 
 // ─── Period tab config ────────────────────────────────────────────────────────
 
@@ -47,6 +57,28 @@ function RankBadge({ rank }: { rank: number }) {
   );
 }
 
+// ─── Rank cell with tie marker (F-198) ────────────────────────────────────────
+
+function RankCell({ row }: { row: RankedRow }) {
+  return (
+    <span className="inline-flex items-center gap-1.5" title={describeStanding(row)}>
+      <span aria-hidden="true">
+        <RankBadge rank={row.rank} />
+      </span>
+      <span className="sr-only">{describeStanding(row)}</span>
+      {row.tied && (
+        <span
+          aria-hidden="true"
+          data-testid="tie-marker"
+          className="rounded bg-gray-700 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-gray-300"
+        >
+          T-{ordinal(row.sharedRank)}
+        </span>
+      )}
+    </span>
+  );
+}
+
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export default function LeaderboardPage(): JSX.Element {
@@ -54,6 +86,7 @@ export default function LeaderboardPage(): JSX.Element {
   const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [generatedAt, setGeneratedAt] = useState<Date>(() => new Date());
 
   useEffect(() => {
     let cancelled = false;
@@ -62,7 +95,11 @@ export default function LeaderboardPage(): JSX.Element {
 
     fetchLeaderboard(period)
       .then((data) => {
-        if (!cancelled) setEntries(data);
+        if (!cancelled) {
+          setEntries(data);
+          // The window ends when the ranking was produced; use the load time.
+          setGeneratedAt(new Date());
+        }
       })
       .catch((e) => {
         if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load leaderboard.");
@@ -75,6 +112,10 @@ export default function LeaderboardPage(): JSX.Element {
       cancelled = true;
     };
   }, [period]);
+
+  const rows = annotateTies(entries);
+  const range = getPeriodRange(period, generatedAt);
+  const rangeLabel = formatPeriodRange(period, generatedAt);
 
   return (
     <div className="container mx-auto px-4 py-8 max-w-4xl space-y-6">
@@ -107,6 +148,30 @@ export default function LeaderboardPage(): JSX.Element {
         ))}
       </div>
 
+      {/* Effective date range for the selected period (F-199) */}
+      <p className="text-sm text-gray-400" data-testid="period-range" aria-live="polite">
+        {range ? (
+          <>
+            Showing bets placed from{" "}
+            <time dateTime={range.start.toISOString()} className="text-gray-200">
+              {formatRangeDate(range.start)}
+            </time>{" "}
+            to{" "}
+            <time dateTime={range.end.toISOString()} className="text-gray-200">
+              {formatRangeDate(range.end)}
+            </time>
+          </>
+        ) : (
+          <span className="text-gray-200">{rangeLabel}</span>
+        )}
+      </p>
+
+      {/* Ranking basis & tie policy (F-198) */}
+      <p className="text-xs text-gray-500" id="leaderboard-ranking-basis">
+        {RANKING_BASIS} Rows marked <span className="font-semibold text-gray-300">T-</span> share
+        that standing with another bettor.
+      </p>
+
       {/* Content */}
       {isLoading ? (
         <LoadingSkeleton variant="table" count={10} />
@@ -134,9 +199,9 @@ export default function LeaderboardPage(): JSX.Element {
           >
             {/* Desktop table */}
             <div className="hidden sm:block overflow-x-auto rounded-xl border border-gray-700">
-              <table className="w-full text-sm">
+              <table className="w-full text-sm" aria-describedby="leaderboard-ranking-basis">
                 <caption className="sr-only">
-                  Leaderboard for the past {period === "all" ? "all time" : period}
+                  Leaderboard for {range ? `the past ${period}, ${rangeLabel}` : "all time"}
                 </caption>
                 <thead className="bg-gray-800">
                   <tr>
@@ -161,7 +226,8 @@ export default function LeaderboardPage(): JSX.Element {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-800">
-                  {entries.map((entry) => {
+                  {rows.map((row) => {
+                    const { entry } = row;
                     const winnings = (Number(BigInt(entry.totalWinnings)) / 1e7).toFixed(2);
                     const winRate =
                       entry.totalBets > 0
@@ -178,7 +244,7 @@ export default function LeaderboardPage(): JSX.Element {
                         }`}
                       >
                         <td className="px-4 py-3 text-center">
-                          <RankBadge rank={entry.rank} />
+                          <RankCell row={row} />
                         </td>
                         <td className="px-4 py-3">
                           <AddressCell address={entry.address} />
@@ -204,7 +270,8 @@ export default function LeaderboardPage(): JSX.Element {
 
             {/* Mobile card list */}
             <div className="sm:hidden space-y-3">
-              {entries.map((entry) => {
+              {rows.map((row) => {
+                const { entry } = row;
                 const winnings = (Number(BigInt(entry.totalWinnings)) / 1e7).toFixed(2);
                 const winRate =
                   entry.totalBets > 0
@@ -221,7 +288,7 @@ export default function LeaderboardPage(): JSX.Element {
                     }`}
                   >
                     <div className="flex items-center justify-between mb-2">
-                      <RankBadge rank={entry.rank} />
+                      <RankCell row={row} />
                       <span className="font-bold text-amber-400">{winnings} XLM</span>
                     </div>
                     <div className="mb-2">
