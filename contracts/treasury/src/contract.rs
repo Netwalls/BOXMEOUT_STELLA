@@ -717,6 +717,45 @@ impl Treasury {
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized))
     }
 
+    /// Splits `total` across fee recipients according to `weights` using the
+    /// shared deterministic weighted-distribution helper (C-192).
+    ///
+    /// # Remainder policy
+    ///
+    /// Fees are indivisible atomic units (stroops), so a weighted split rarely
+    /// divides evenly. The policy is:
+    ///
+    /// 1. Each recipient first receives `floor(total * weight / sum(weights))`.
+    /// 2. The leftover `total - sum(floors)` units (always strictly less than
+    ///    the number of recipients) are handed out one unit at a time, in the
+    ///    order the recipients appear in `weights`.
+    ///
+    /// Because the leftover is distributed by position, the result is fully
+    /// deterministic for a given ordering, and the assigned amounts always sum
+    /// to `total` exactly — no stroop is created or lost. Callers that need a
+    /// different tie-break must order `weights` accordingly.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The Soroban execution environment.
+    /// * `total` - Total amount to distribute, in stroops. Must be non-negative.
+    /// * `weights` - Per-recipient weights, in the same order as the recipients.
+    ///
+    /// # Returns
+    ///
+    /// A `Vec<i128>` of assigned amounts, parallel to `weights`, whose sum is
+    /// exactly `total`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `total` is negative or if the weights are empty / all zero.
+    pub fn allocate_fees(env: Env, total: i128, weights: Vec<u32>) -> Vec<i128> {
+        if total < 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
+        crate::math::weighted_distribution(&env, total, &weights)
+    }
+
     // ─── C-65: Two-step admin rotation ────────────────────────────────────────
 
     /// Nominates `new_admin` as the pending administrator.

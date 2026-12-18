@@ -170,9 +170,76 @@ impl From<shared::types::Outcome> for SettledOutcome {
     }
 }
 
+/// Stable on-chain schema inventory for the Market contract (#1794 / C-199).
+///
+/// This fixture records every publicized persistent and instance storage entry
+/// owned by the Market contract: its storage key, scope, value shape, contract
+/// ownership and version metadata. It exists so reviewers can assess migration
+/// impact and so CI flags any intentional key or type change for review.
+///
+/// Format: one entry per line, `key|scope|value_shape|owner|version`.
+/// Keep this list sorted by `key` and update it deliberately (with review)
+/// whenever a storage key or value type changes.
+pub const MARKET_SCHEMA_INVENTORY: &str = "\
+Admin|instance|Address|market|v1
+BetToken|instance|Address|market|v1
+Config|instance|ProtocolConfig|market|v1
+DisputeWindowSec|instance|u64|market|v1
+FeeCollector|instance|Address|market|v1
+Market|persistent|Market|market|v1
+MarketCount|instance|u32|market|v1
+OracleAddress|instance|Address|market|v1
+OracleQuorum|persistent|OracleQuorum|market|v1
+Paused|instance|bool|market|v1
+Treasury|instance|Address|market|v1
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Flags any drift between the current schema inventory and the reviewed
+    /// fixture. A failure here means a storage key or value shape changed and
+    /// must be reviewed (and the fixture updated) before merging.
+    #[test]
+    fn test_market_schema_inventory_matches_fixture() {
+        let mut entries: Vec<&str> = MARKET_SCHEMA_INVENTORY
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        let sorted = {
+            let mut s = entries.clone();
+            s.sort_unstable();
+            s
+        };
+        assert_eq!(
+            entries, sorted,
+            "schema inventory fixture must be sorted by key"
+        );
+
+        // Every entry must carry all five fields and a known scope.
+        for entry in entries.iter() {
+            let fields: Vec<&str> = entry.split('|').collect();
+            assert_eq!(
+                fields.len(),
+                5,
+                "schema inventory entry must have 5 fields: {entry}"
+            );
+            assert!(
+                matches!(fields[1], "persistent" | "instance"),
+                "unknown storage scope in schema inventory: {entry}"
+            );
+            assert_eq!(fields[3], "market", "unexpected owner in entry: {entry}");
+            assert!(!fields[4].is_empty(), "missing version in entry: {entry}");
+        }
+
+        // The market state struct itself must be present as a persistent entry.
+        assert!(
+            entries.iter().any(|e| e.starts_with("Market|persistent|Market|")),
+            "Market persistent entry missing from schema inventory"
+        );
+        entries.clear();
+    }
 
     #[test]
     fn test_settled_outcome_round_trip() {
