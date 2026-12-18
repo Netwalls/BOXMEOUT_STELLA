@@ -38,6 +38,12 @@ const BETTING_ENDS_AT: u64 = 2_000;
 const SCHEDULED_AT: u64 = 3_000;
 const BET_AMOUNT: i128 = 1_000;
 
+/// Small wallet fixture: a handful of bets from one address.
+const WALLET_POSITIONS_SMALL: u32 = 5;
+/// Representative wallet fixture: the per-address bet cap, i.e. the largest
+/// position list a wallet can accumulate.
+const WALLET_POSITIONS_REPRESENTATIVE: u32 = MAX_BETS_PER_ADDRESS;
+
 // ─── Mocks ────────────────────────────────────────────────────────────────────
 
 #[contract]
@@ -233,4 +239,43 @@ fn sweep_dust_stays_within_budget() {
     let (_, cost) = measure(&h.env, || h.market.sweep_dust(&h.market_id));
 
     assert_within_budget("market_sweep_dust", cost);
+}
+
+/// Places `bet_count` bets from a single address and returns that address.
+fn seed_wallet_bets(h: &Harness, bet_count: u32) -> Address {
+    let wallet = Address::generate(&h.env);
+    for _ in 0..bet_count {
+        h.market.place_bet(&wallet, &BetSide::FighterA, &BET_AMOUNT);
+    }
+    wallet
+}
+
+#[test]
+fn wallet_positions_read_at_small_size_stays_within_budget() {
+    let h = setup();
+    let wallet = seed_wallet_bets(&h, WALLET_POSITIONS_SMALL);
+
+    let (positions, cost) = measure(&h.env, || h.market.get_bets_by_address(&wallet));
+
+    assert_eq!(
+        positions.len(),
+        WALLET_POSITIONS_SMALL,
+        "fixture size mismatch: expected {WALLET_POSITIONS_SMALL} wallet positions"
+    );
+    assert_within_budget("market_wallet_positions_small", cost);
+}
+
+#[test]
+fn wallet_positions_read_at_representative_size_stays_within_budget() {
+    let h = setup();
+    let wallet = seed_wallet_bets(&h, WALLET_POSITIONS_REPRESENTATIVE);
+
+    let (positions, cost) = measure(&h.env, || h.market.get_bets_by_address(&wallet));
+
+    assert_eq!(
+        positions.len(),
+        WALLET_POSITIONS_REPRESENTATIVE,
+        "fixture size mismatch: expected {WALLET_POSITIONS_REPRESENTATIVE} wallet positions"
+    );
+    assert_within_budget("market_wallet_positions_representative", cost);
 }

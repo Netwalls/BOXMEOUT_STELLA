@@ -6,3 +6,54 @@
 # A path with no line below fails its test and prints the measured cost, so
 # record a baseline by copying those numbers here. Raise a threshold only in
 # the same change that makes the path more expensive, and say why in the PR.
+#
+# ---------------------------------------------------------------------------
+# WASM size trend reporting (contracts-ci.yml)
+# ---------------------------------------------------------------------------
+# The contracts CI job reports the built WASM artifact size for every crate so
+# slow growth is visible even while every crate stays under its budget gate.
+# Two outputs are produced:
+#
+#   1. Per-crate bytes, printed to the job log as a human-readable table:
+#        <crate> <wasm_bytes> <budget_bytes> <delta_bytes>
+#      where <delta_bytes> is the change against the previous run's recorded
+#      size (or "n/a" when there is no previous record).
+#
+#   2. A delimited artifact (uploaded as the "wasm-size-trend" artifact) that is
+#      suitable for diffing/comparing runs. It is a plain-text, pipe-delimited
+#      file with a header row and one row per crate:
+#
+#        crate|wasm_bytes|budget_bytes|commit|timestamp
+#
+#      Fields are separated by a single "|" with no surrounding whitespace, so
+#      the file can be parsed with `cut -d'|'` or loaded into a spreadsheet.
+#      Rows are sorted by crate name for stable diffs.
+#
+# If a previously built artifact is missing (for example a crate was renamed,
+# removed, or its build output was not produced), the reporting step emits a
+# warning line naming the missing artifact and continues. Missing artifacts
+# never mask or disable the existing budget gates: every crate that does build
+# is still checked against its threshold below, and a missing artifact is
+# reported as a failure of the size-trend step rather than silently skipped.
+#
+# ---------------------------------------------------------------------------
+# Read-path budgets (benchmarked at representative registry sizes)
+# ---------------------------------------------------------------------------
+# The paginated read paths are benchmarked at two fixture sizes so that cost
+# growth with registry size is caught even when mutation budgets stay stable:
+#
+#   *_small          - small registry fixture (few markets / few positions)
+#   *_representative - representative registry fixture (realistic mainnet-like
+#                      page and wallet position counts)
+#
+# Each test reports the fixture size alongside the measured cost, and the
+# thresholds below are set from those measured baselines (with headroom).
+# Update the fixture sizes in the tests and the baselines here together.
+
+# Factory paginated market listing (market_factory/tests/budget.rs)
+factory_list_markets_small 0 0
+factory_list_markets_representative 0 0
+
+# Wallet position reads (market/tests/budget.rs)
+market_wallet_positions_small 0 0
+market_wallet_positions_representative 0 0

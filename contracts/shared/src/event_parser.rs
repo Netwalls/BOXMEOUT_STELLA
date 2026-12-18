@@ -5,6 +5,7 @@
 
 use soroban_sdk::{Address, Bytes, Env, Map, String, Symbol, TryFromVal, Val, Vec};
 
+use crate::events::{optional_field, OptionalField};
 use crate::types::{BetRecord, ClaimReceipt, Outcome};
 
 // ─── Typed event structs ──────────────────────────────────────────────────────
@@ -72,21 +73,31 @@ pub struct RefundClaimedEvent {
 }
 
 /// Decoded payload of the `MarketCancelledEvent` contract event.
+///
+/// `reason` is an optional field. It is decoded using the canonical optional
+/// representation from [`crate::events`]: an omitted field decodes to
+/// [`OptionalField::Missing`], while a present field (including an explicit
+/// empty string) decodes to [`OptionalField::Present`].
 #[derive(Clone, Debug)]
 pub struct MarketCancelledEvent {
     /// Numeric market identifier.
     pub market_id: u64,
-    /// Human-readable reason.
-    pub reason: String,
+    /// Human-readable reason, if present.
+    pub reason: OptionalField<String>,
 }
 
 /// Decoded payload of the `MarketDisputedEvent` contract event.
+///
+/// `reason` is an optional field. It is decoded using the canonical optional
+/// representation from [`crate::events`]: an omitted field decodes to
+/// [`OptionalField::Missing`], while a present field (including an explicit
+/// empty string) decodes to [`OptionalField::Present`].
 #[derive(Clone, Debug)]
 pub struct MarketDisputedEvent {
     /// Numeric market identifier.
     pub market_id: u64,
-    /// Human-readable reason.
-    pub reason: String,
+    /// Human-readable reason, if present.
+    pub reason: OptionalField<String>,
 }
 
 /// Decoded payload of the `DisputeResolvedEvent` contract event.
@@ -99,14 +110,19 @@ pub struct DisputeResolvedEvent {
 }
 
 /// Decoded payload of the `ResolutionDisputedEvent` contract event.
+///
+/// `reason` is an optional field. It is decoded using the canonical optional
+/// representation from [`crate::events`]: an omitted field decodes to
+/// [`OptionalField::Missing`], while a present field (including explicit empty
+/// bytes) decodes to [`OptionalField::Present`].
 #[derive(Clone, Debug)]
 pub struct ResolutionDisputedEvent {
     /// Numeric market identifier.
     pub market_id: u64,
     /// Address that raised the dispute.
     pub disputer: Address,
-    /// Dispute reason bytes.
-    pub reason: Bytes,
+    /// Dispute reason bytes, if present.
+    pub reason: OptionalField<Bytes>,
 }
 
 /// Decoded payload of the `ResolutionFinalizedEvent` contract event.
@@ -328,6 +344,51 @@ fn struct_field<T: TryFromVal<Env, Val>>(
     T::try_from_val(env, &val).map_err(|_| ParseError::InvalidType)
 }
 
+/// Reads an optional field from a map encoding, preserving the distinction
+/// between an absent key and a present value.
+///
+/// - Key absent from the map -> [`OptionalField::Missing`].
+/// - Key present and convertible to `T` -> [`OptionalField::Present`] (this
+///   includes explicit zero or empty values).
+/// - Key present but not convertible to `T` -> [`ParseError::InvalidType`].
+fn optional_struct_field<T: TryFromVal<Env, Val>>(
+    env: &Env,
+    map: &Map<Symbol, Val>,
+    name: &str,
+) -> Result<OptionalField<T>, ParseError> {
+    match map.get(Symbol::new(env, name)) {
+        None => Ok(OptionalField::Missing),
+        Some(val) => {
+            let decoded = T::try_from_val(env, &val).map_err(|_| ParseError::InvalidType)?;
+            Ok(OptionalField::Present(decoded))
+        }
+    }
+}
+
+/// Decodes an optional field from a tuple-encoded data value.
+///
+/// `idx` is the position of the optional element. When the tuple is shorter
+/// than `idx + 1` the field is treated as omitted and decodes to
+/// [`OptionalField::Missing`]; otherwise the element is decoded and wrapped in
+/// [`OptionalField::Present`]. A tuple longer than `max_len` is rejected.
+fn optional_tuple_elem<T: TryFromVal<Env, Val>>(
+    env: &Env,
+    elems: &Vec<Val>,
+    idx: u32,
+    max_len: u32,
+) -> Result<OptionalField<T>, ParseError> {
+    if elems.len() > max_len {
+        return Err(ParseError::InvalidLength);
+    }
+    match elems.get(idx) {
+        None => Ok(OptionalField::Missing),
+        Some(val) => {
+            let decoded = T::try_from_val(env, &val).map_err(|_| ParseError::InvalidType)?;
+            Ok(OptionalField::Present(decoded))
+        }
+    }
+}
+
 /// Decodes a `BetRecord` from its map encoding without panicking.
 fn decode_bet_record(env: &Env, data: &Val) -> Result<BetRecord, ParseError> {
     const FIELDS: [&str; 7] = [
@@ -349,6 +410,24 @@ fn decode_bet_record(env: &Env, data: &Val) -> Result<BetRecord, ParseError> {
         placed_at: struct_field(env, &map, "placed_at")?,
         claimed: struct_field(env, &map, "claimed")?,
     })
+}
+
+/// Decodes an optional `String` field from either a bare `String` value or a
+/// map encoding that may omit the key.
+///
+/// A bare `String` (including an empty one) is always present. For a map, an
+/// absent key yields [`OptionalField::Missing`] and a present key yields
+/// [`OptionalField::Present`].
+fn decode_optional_string_field(
+    env: &Env,
+    data: &Val,
+    name: &str,
+) -> Result<OptionalField<String>, ParseError> {
+    if let Ok(map) = Map::<Symbol, Val>::try_from_val(env, data) {
+        return optional_struct_field::<String>(env, &map, name);
+    }
+    let value: String = decode_data(env, data)?;
+    Ok(optional_field(Some(value)))
 }
 
 /// Decodes a `ClaimReceipt` from its map encoding without panicking.
@@ -473,28 +552,36 @@ pub fn parse_refund_claimed_event(
 /// Parses a raw `market_cancelled` event.
 ///
 /// Topics: `(Symbol("market_cancelled"), market_id: u64)`
-/// Data:   `String` (reason)
+/// Data:   `String` (reason), or a map with an optional `reason` key.
+///
+/// The `reason` field is optional. An omitted value decodes to
+/// [`OptionalField::Missing`]; an explicit empty string decodes to
+/// [`OptionalField::Present`] with an empty `String`.
 pub fn parse_market_cancelled_event(
     env: &Env,
     topics: &Vec<Val>,
     data: &Val,
 ) -> Result<MarketCancelledEvent, ParseError> {
     let market_id: u64 = get_topic(env, topics, 1)?;
-    let reason: String = decode_data(env, data)?;
+    let reason = decode_optional_string_field(env, data, "reason")?;
     Ok(MarketCancelledEvent { market_id, reason })
 }
 
 /// Parses a raw `market_disputed` event.
 ///
 /// Topics: `(Symbol("market_disputed"), market_id: u64)`
-/// Data:   `String` (reason)
+/// Data:   `String` (reason), or a map with an optional `reason` key.
+///
+/// The `reason` field is optional. An omitted value decodes to
+/// [`OptionalField::Missing`]; an explicit empty string decodes to
+/// [`OptionalField::Present`] with an empty `String`.
 pub fn parse_market_disputed_event(
     env: &Env,
     topics: &Vec<Val>,
     data: &Val,
 ) -> Result<MarketDisputedEvent, ParseError> {
     let market_id: u64 = get_topic(env, topics, 1)?;
-    let reason: String = decode_data(env, data)?;
+    let reason = decode_optional_string_field(env, data, "reason")?;
     Ok(MarketDisputedEvent { market_id, reason })
 }
 
@@ -518,16 +605,24 @@ pub fn parse_dispute_resolved_event(
 /// Parses a raw `resolution_disputed` event.
 ///
 /// Topics: `(Symbol("resolution_disputed"), market_id: u64)`
-/// Data:   `(disputer: Address, reason: Bytes)`
+/// Data:   `(disputer: Address, reason: Bytes)` or `(disputer: Address)`.
+///
+/// The `reason` field is optional. A tuple with only the `disputer` element
+/// decodes `reason` to [`OptionalField::Missing`]; a tuple that includes the
+/// second element decodes it to [`OptionalField::Present`], including when the
+/// bytes are empty.
 pub fn parse_resolution_disputed_event(
     env: &Env,
     topics: &Vec<Val>,
     data: &Val,
 ) -> Result<ResolutionDisputedEvent, ParseError> {
     let market_id: u64 = get_topic(env, topics, 1)?;
-    let elems = decode_tuple_elems(env, data, 2)?;
+    let elems: Vec<Val> = decode_data(env, data)?;
+    if elems.len() < 1 || elems.len() > 2 {
+        return Err(ParseError::InvalidLength);
+    }
     let disputer: Address = tuple_elem(env, &elems, 0)?;
-    let reason: Bytes = tuple_elem(env, &elems, 1)?;
+    let reason = optional_tuple_elem::<Bytes>(env, &elems, 1, 2)?;
     Ok(ResolutionDisputedEvent {
         market_id,
         disputer,
@@ -1055,7 +1150,7 @@ mod tests {
         let ev = last_event!(env);
         let parsed = parse_market_cancelled_event(&env, &ev.1, &ev.2).unwrap();
         assert_eq!(parsed.market_id, 7);
-        assert_eq!(parsed.reason, s(&env, "postponed"));
+        assert_eq!(parsed.reason, OptionalField::Present(s(&env, "postponed")));
     }
 
     #[test]
@@ -1067,7 +1162,7 @@ mod tests {
         let ev = last_event!(env);
         let parsed = parse_market_disputed_event(&env, &ev.1, &ev.2).unwrap();
         assert_eq!(parsed.market_id, 8);
-        assert_eq!(parsed.reason, s(&env, "conflict"));
+        assert_eq!(parsed.reason, OptionalField::Present(s(&env, "conflict")));
     }
 
     #[test]
@@ -1094,7 +1189,120 @@ mod tests {
         let parsed = parse_resolution_disputed_event(&env, &ev.1, &ev.2).unwrap();
         assert_eq!(parsed.market_id, 10);
         assert_eq!(parsed.disputer, disputer);
-        assert_eq!(parsed.reason, reason);
+        assert_eq!(parsed.reason, OptionalField::Present(reason));
+    }
+
+    // ─── Optional field fixtures ──────────────────────────────────────────────
+
+    /// Fixture: `market_cancelled` payload whose `reason` key is omitted.
+    fn market_cancelled_omitted_fixture(env: &Env) -> soroban_sdk::Val {
+        let mut map: soroban_sdk::Map<soroban_sdk::Symbol, soroban_sdk::Val> =
+            soroban_sdk::Map::new(env);
+        map.set(soroban_sdk::Symbol::new(env, "market_id"), 7u64.into());
+        map.into()
+    }
+
+    /// Fixture: `market_cancelled` payload with an explicit empty `reason`.
+    fn market_cancelled_empty_fixture(env: &Env) -> soroban_sdk::Val {
+        let mut map: soroban_sdk::Map<soroban_sdk::Symbol, soroban_sdk::Val> =
+            soroban_sdk::Map::new(env);
+        map.set(soroban_sdk::Symbol::new(env, "market_id"), 7u64.into());
+        map.set(
+            soroban_sdk::Symbol::new(env, "reason"),
+            s(env, "").into(),
+        );
+        map.into()
+    }
+
+    /// Fixture: `resolution_disputed` tuple with only the `disputer` element.
+    fn resolution_disputed_omitted_fixture(env: &Env, disputer: &Address) -> soroban_sdk::Val {
+        let mut elems: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(env);
+        elems.push_back(disputer.clone().into());
+        elems.into()
+    }
+
+    /// Fixture: `resolution_disputed` tuple with explicit empty `reason` bytes.
+    fn resolution_disputed_empty_fixture(env: &Env, disputer: &Address) -> soroban_sdk::Val {
+        let mut elems: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(env);
+        elems.push_back(disputer.clone().into());
+        elems.push_back(soroban_sdk::Bytes::new(env).into());
+        elems.into()
+    }
+
+    fn topics_for(env: &Env, name: &str, market_id: u64) -> soroban_sdk::Vec<soroban_sdk::Val> {
+        let mut topics: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(env);
+        topics.push_back(soroban_sdk::Symbol::new(env, name).into());
+        topics.push_back(market_id.into());
+        topics
+    }
+
+    #[test]
+    fn test_market_cancelled_omitted_reason_is_missing() {
+        let (env, _id) = setup();
+        let topics = topics_for(&env, "market_cancelled", 7);
+        let data = market_cancelled_omitted_fixture(&env);
+        let parsed = parse_market_cancelled_event(&env, &topics, &data).unwrap();
+        assert_eq!(parsed.market_id, 7);
+        assert_eq!(parsed.reason, OptionalField::Missing);
+    }
+
+    #[test]
+    fn test_market_cancelled_empty_reason_is_present() {
+        let (env, _id) = setup();
+        let topics = topics_for(&env, "market_cancelled", 7);
+        let data = market_cancelled_empty_fixture(&env);
+        let parsed = parse_market_cancelled_event(&env, &topics, &data).unwrap();
+        assert_eq!(parsed.market_id, 7);
+        assert_eq!(parsed.reason, OptionalField::Present(s(&env, "")));
+        assert_ne!(parsed.reason, OptionalField::Missing);
+    }
+
+    #[test]
+    fn test_market_disputed_omitted_reason_is_missing() {
+        let (env, _id) = setup();
+        let topics = topics_for(&env, "market_disputed", 8);
+        let data = market_cancelled_omitted_fixture(&env);
+        let parsed = parse_market_disputed_event(&env, &topics, &data).unwrap();
+        assert_eq!(parsed.market_id, 8);
+        assert_eq!(parsed.reason, OptionalField::Missing);
+    }
+
+    #[test]
+    fn test_market_disputed_empty_reason_is_present() {
+        let (env, _id) = setup();
+        let topics = topics_for(&env, "market_disputed", 8);
+        let data = market_cancelled_empty_fixture(&env);
+        let parsed = parse_market_disputed_event(&env, &topics, &data).unwrap();
+        assert_eq!(parsed.market_id, 8);
+        assert_eq!(parsed.reason, OptionalField::Present(s(&env, "")));
+    }
+
+    #[test]
+    fn test_resolution_disputed_omitted_reason_is_missing() {
+        let (env, _id) = setup();
+        let disputer = addr(&env);
+        let topics = topics_for(&env, "resolution_disputed", 10);
+        let data = resolution_disputed_omitted_fixture(&env, &disputer);
+        let parsed = parse_resolution_disputed_event(&env, &topics, &data).unwrap();
+        assert_eq!(parsed.market_id, 10);
+        assert_eq!(parsed.disputer, disputer);
+        assert_eq!(parsed.reason, OptionalField::Missing);
+    }
+
+    #[test]
+    fn test_resolution_disputed_empty_reason_is_present() {
+        let (env, _id) = setup();
+        let disputer = addr(&env);
+        let topics = topics_for(&env, "resolution_disputed", 10);
+        let data = resolution_disputed_empty_fixture(&env, &disputer);
+        let parsed = parse_resolution_disputed_event(&env, &topics, &data).unwrap();
+        assert_eq!(parsed.market_id, 10);
+        assert_eq!(parsed.disputer, disputer);
+        assert_eq!(
+            parsed.reason,
+            OptionalField::Present(soroban_sdk::Bytes::new(&env))
+        );
+        assert_ne!(parsed.reason, OptionalField::Missing);
     }
 
     #[test]
