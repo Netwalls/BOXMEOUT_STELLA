@@ -38,6 +38,39 @@ jobs:
         working-directory: contracts
         run: cargo build --release --target wasm32-unknown-unknown
 
+      - name: Report WASM artifact sizes
+        working-directory: contracts
+        run: |
+          set -euo pipefail
+          out="wasm-sizes.csv"
+          echo "crate,bytes,sha256" > "$out"
+          shopt -s nullglob
+          wasms=(target/wasm32-unknown-unknown/release/*.wasm)
+          if [ ${#wasms[@]} -eq 0 ]; then
+            echo "::warning::No WASM artifacts found under target/wasm32-unknown-unknown/release; reporting empty size trend data."
+          fi
+          for wasm in "${wasms[@]}"; do
+            name="$(basename "$wasm" .wasm)"
+            bytes="$(wc -c < "$wasm" | tr -d ' ')"
+            sha="$(sha256sum "$wasm" | awk '{print $1}')"
+            echo "${name},${bytes},${sha}" >> "$out"
+            echo "WASM size: ${name} = ${bytes} bytes (sha256 ${sha})"
+          done
+          {
+            echo "### WASM artifact sizes"
+            echo
+            echo '```csv'
+            cat "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload WASM size trend data
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-sizes-${{ github.sha }}
+          path: contracts/wasm-sizes.csv
+          if-no-files-found: warn
+
       - name: Run contract tests
         working-directory: contracts
         run: cargo test --release
