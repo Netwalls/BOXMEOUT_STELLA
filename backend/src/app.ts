@@ -18,6 +18,7 @@ import oracleRoutes from "./api/routes/oracle.routes";
 import healthRoutes from "./api/routes/health.routes";
 import docsRoutes from "./api/routes/docs.routes";
 import { maintenanceMiddleware } from "./api/middleware/maintenance.middleware";
+import { inFlightTrackingMiddleware } from "./lib/shutdown";
 
 /** B-141 (#1577): canonical versioned prefix for every resource router. */
 export const API_VERSION_PREFIX = "/api/v1";
@@ -27,8 +28,7 @@ export const API_VERSION_PREFIX = "/api/v1";
  * Advertised on every legacy response so clients can see the deadline.
  * Override with the API_SUNSET_DATE env var (HTTP-date format).
  */
-const API_SUNSET_DATE =
-  process.env.API_SUNSET_DATE ?? "Tue, 01 Jun 2027 00:00:00 GMT";
+const API_SUNSET_DATE = process.env.API_SUNSET_DATE ?? "Tue, 01 Jun 2027 00:00:00 GMT";
 
 /**
  * B-141 (#1577): resource routers, mounted under a version prefix.
@@ -63,10 +63,7 @@ function legacyApiDeprecationMiddleware(
 ): void {
   res.setHeader("Deprecation", "true");
   res.setHeader("Sunset", API_SUNSET_DATE);
-  res.setHeader(
-    "Link",
-    `<${API_VERSION_PREFIX}${req.path}>; rel="successor-version"`
-  );
+  res.setHeader("Link", `<${API_VERSION_PREFIX}${req.path}>; rel="successor-version"`);
   next();
 }
 
@@ -124,6 +121,11 @@ export function createApp(): express.Application {
   app.use(maintenanceMiddleware());
 
   app.use("/", healthRoutes);
+
+  // B-164: count in-flight API work so a rolling shutdown can drain it, and
+  // answer 503 + Connection: close to requests that arrive once draining starts.
+  // Mounted after the probes so /health, /ready and /metrics keep answering.
+  app.use(inFlightTrackingMiddleware());
 
   // B-141 (#1577): every resource router lives behind one versioned prefix.
   // Mounted twice: at /api/v1 (canonical) and at /api (deprecated alias), so a
