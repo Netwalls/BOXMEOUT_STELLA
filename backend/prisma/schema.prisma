@@ -143,14 +143,21 @@ model Dispute {
 }
 
 model OracleResult {
-  id          String   @id @default(uuid())
-  marketId    String   @unique
-  market      Market   @relation(fields: [marketId], references: [id])
-  reportedBy  String
-  outcome     Outcome
-  source      String
-  reportedAt  DateTime @default(now())
-  confirmed   Boolean  @default(false)
+  id                String    @id @default(uuid())
+  marketId          String    @unique
+  market            Market    @relation(fields: [marketId], references: [id])
+  reportedBy        String
+  outcome           Outcome
+  source            String
+  reportedAt        DateTime  @default(now())
+  confirmed         Boolean   @default(false)
+  /// B-179 (#1732): provenance of imported results. All nullable so older rows
+  /// read correctly with absent provenance.
+  providerIdentity  String?
+  externalEventRef  String?
+  retrievedAt       DateTime?
+
+  @@index([providerIdentity, externalEventRef])
 }
 
 // B-143 (#1579): every individual oracle report. OracleResult stays the single

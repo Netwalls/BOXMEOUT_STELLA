@@ -45,9 +45,9 @@ import {
   finalizeJobSuccess,
   finalizeJobFailure,
   lifecycleLockSkipped,
+  lifecycleJobQueueLagSeconds,
 } from "../metrics";
 import { getRpcServer } from "../lib/soroban";
-import { withTimeout } from "../lib/timeout";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -71,6 +71,101 @@ const REDIS_CONNECTION = {
 
 /** Queue name for oracle result submissions. */
 export const ORACLE_SUBMISSION_QUEUE = "oracle-result-submission";
+
+// ─── Resolution outcome classification (#1729 / B-176) ────────────────────────
+
+/** Explicit retry/stop decision for a resolution job outcome. */
+export type ResolutionDecision = "retry" | "stop";
+
+/** Classified outcome of a resolution job, with the reason that drove it. */
+export interface ResolutionOutcome {
+  decision: ResolutionDecision;
+  reason: string;
+}
+
+/** Result types that can be submitted to the oracle contract. */
+export const SUPPORTED_RESULT_TYPES = ["YES", "NO", "INVALID"] as const;
+export type SupportedResultType = (typeof SUPPORTED_RESULT_TYPES)[number];
+
+/** Error codes/messages that indicate a transient provider failure. */
+const TRANSIENT_ERROR_PATTERNS = [
+  /timeout/i,
+  /timed out/i,
+  /ETIMEDOUT/,
+  /ECONNRESET/,
+  /ECONNREFUSED/,
+  /socket hang up/i,
+  /temporarily unavailable/i,
+  /rate limit/i,
+  /429/,
+  /503/,
+];
+
+/** Error codes/messages that indicate the market is already finalized. */
+const ALREADY_FINALIZED_PATTERNS = [
+  /already\s+(finalized|resolved)/i,
+  /market\s+(is\s+)?(already\s+)?(finalized|resolved)/i,
+  /ALREADY_FINALIZED/,
+];
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return `${err.name}: ${err.message}`;
+  if (typeof err === "string") return err;
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
+/**
+ * Classifies a resolution job outcome into an explicit retry or stop decision
+ * with a machine-readable reason.
+ *
+ * - RPC timeouts / transient provider errors -> retry
+ * - Market already finalized/resolved -> stop
+ * - Supported, submittable result -> stop (submitted)
+ */
+export function classifyResolutionOutcome(input: {
+  resultType?: string | null;
+  error?: unknown;
+  marketStatus?: MarketStatus | string | null;
+}): ResolutionOutcome {
+  const { resultType, error, marketStatus } = input;
+
+  if (error !== undefined && error !== null) {
+    const msg = errorMessage(error);
+    if (TRANSIENT_ERROR_PATTERNS.some((p) => p.test(msg))) {
+      const isTimeout = /timeout|timed out|ETIMEDOUT/i.test(msg);
+      return {
+        decision: "retry",
+        reason: isTimeout ? "rpc_timeout" : "transient_provider_error",
+      };
+    }
+    if (ALREADY_FINALIZED_PATTERNS.some((p) => p.test(msg))) {
+      return { decision: "stop", reason: "market_already_finalized" };
+    }
+    // Unknown errors are treated as retryable so transient issues are not lost.
+    return { decision: "retry", reason: "transient_provider_error" };
+  }
+
+  if (
+    marketStatus === MarketStatus.Resolved ||
+    marketStatus === "Resolved" ||
+    marketStatus === "resolved"
+  ) {
+    return { decision: "stop", reason: "market_already_finalized" };
+  }
+
+  if (
+    resultType &&
+    (SUPPORTED_RESULT_TYPES as readonly string[]).includes(resultType)
+  ) {
+    return { decision: "stop", reason: "submitted" };
+  }
+
+  return { decision: "stop", reason: "unsupported_result_type" };
+}
 
 // ─── Oracle submission queue (#1257) ──────────────────────────────────────────
 
@@ -111,7 +206,7 @@ export async function enqueueOracleSubmission(marketId: string): Promise<void> {
  */
 export const oracleSubmissionWorker = new Worker(
   ORACLE_SUBMISSION_QUEUE,
-  async (job: Job<{ marketId: string }>) => {
+  async (job: Job<{ marketId: string }>): Promise<ResolutionOutcome> => {
     const { marketId } = job.data;
     const market = await db.market.findUnique({
       where: { id: marketId },
@@ -119,14 +214,44 @@ export const oracleSubmissionWorker = new Worker(
     });
 
     if (!market || !market.oracleResult) {
+      const outcome = classifyResolutionOutcome({
+        error: new Error(`oracle result missing for market ${marketId}`),
+      });
+      logger.warn({ marketId, outcome }, "oracle result submission outcome");
       throw new Error(`oracle result missing for market ${marketId}`);
     }
 
-    const server = getRpcServer();
-    const keypair = Keypair.fromSecret(ADMIN_SECRET);
-    await finalizeMarketOnChain(server, keypair, market);
+    // Already finalized/resolved markets are terminal: stop without retrying.
+    const preOutcome = classifyResolutionOutcome({
+      resultType: market.oracleResult.outcome,
+      marketStatus: market.status,
+    });
+    if (preOutcome.reason === "market_already_finalized") {
+      logger.info({ marketId, outcome: preOutcome }, "oracle result submission outcome");
+      return preOutcome;
+    }
 
-    logger.info({ marketId }, "oracle result submitted on-chain");
+    try {
+      const server = getRpcServer();
+      const keypair = Keypair.fromSecret(ADMIN_SECRET);
+      await finalizeMarketOnChain(server, keypair, market);
+
+      const outcome = classifyResolutionOutcome({
+        resultType: market.oracleResult.outcome,
+      });
+      logger.info({ marketId, outcome }, "oracle result submitted on-chain");
+      return outcome;
+    } catch (err) {
+      const outcome = classifyResolutionOutcome({
+        resultType: market.oracleResult.outcome,
+        error: err,
+      });
+      logger.warn({ marketId, outcome, err }, "oracle result submission outcome");
+      if (outcome.decision === "retry") {
+        throw err;
+      }
+      return outcome;
+    }
   },
   { connection: REDIS_CONNECTION }
 );
@@ -365,6 +490,19 @@ async function autoFinalizeExpiredWindows(): Promise<void> {
     markets.map(async (market) => {
       if (!market.oracleResult) return; // type guard
 
+      const outcome = classifyResolutionOutcome({
+        resultType: market.oracleResult.outcome,
+        marketStatus: market.status,
+      });
+
+      if (outcome.decision === "stop" && outcome.reason !== "submitted") {
+        logger.info(
+          { marketId: market.id, outcome },
+          "market finalize stopped by outcome classification"
+        );
+        return;
+      }
+
       try {
         // Enqueue the on-chain resolve_market submission with retries and
         // backoff. The per-market idempotency key prevents double submission.
@@ -388,11 +526,18 @@ async function autoFinalizeExpiredWindows(): Promise<void> {
         );
 
         logger.info(
-          { marketId: market.id, outcome: market.oracleResult.outcome },
+          { marketId: market.id, outcome: market.oracleResult.outcome, decision: outcome },
           "market finalized and resolved"
         );
       } catch (err) {
-        logger.error({ err, marketId: market.id }, "failed to finalize market");
+        const failureOutcome = classifyResolutionOutcome({
+          resultType: market.oracleResult.outcome,
+          error: err,
+        });
+        logger.error(
+          { err, marketId: market.id, outcome: failureOutcome },
+          "failed to finalize market"
+        );
       }
     })
   );
@@ -501,7 +646,36 @@ export async function runSingleFlight(
  * Dispatches a lifecycle job to its handler, runs it under the single-flight
  * lock, and records the outcome in the job counters.
  */
+/** Known lifecycle job names eligible for queue lag measurement. */
+const KNOWN_LIFECYCLE_JOBS = new Set<string>([LOCK_JOB_NAME, FINALIZE_JOB_NAME]);
+
+/**
+ * Records queue lag (start time minus scheduled eligibility time) for a
+ * lifecycle job. Only known job types are measured.
+ */
+export function recordLifecycleQueueLag(
+  jobName: string,
+  scheduledEligibilityMs: number | undefined,
+  startMs: number = Date.now()
+): number | null {
+  if (!KNOWN_LIFECYCLE_JOBS.has(jobName)) return null;
+  if (typeof scheduledEligibilityMs !== "number" || !Number.isFinite(scheduledEligibilityMs)) {
+    return null;
+  }
+  const lagSeconds = Math.max(0, (startMs - scheduledEligibilityMs) / 1000);
+  lifecycleJobQueueLagSeconds.observe({ job: jobName }, lagSeconds);
+  return lagSeconds;
+}
+
 export async function processLifecycleJob(job: Job): Promise<void> {
+  const scheduledEligibilityMs =
+    typeof job.data?.scheduledAt === "number"
+      ? job.data.scheduledAt
+      : typeof job.timestamp === "number"
+        ? job.timestamp
+        : undefined;
+  recordLifecycleQueueLag(job.name, scheduledEligibilityMs, Date.now());
+
   switch (job.name) {
     case LOCK_JOB_NAME:
       return runTrackedJob(LOCK_JOB_NAME, lockJobSuccess, lockJobFailure, enforceMarketLocks);
@@ -545,7 +719,7 @@ export async function startResolutionService(): Promise<void> {
     await lifecycleQueue.upsertJobScheduler(
       name,
       { every: LIFECYCLE_INTERVAL_MS },
-      { name, data: {} }
+      { name, data: { scheduledAt: Date.now() } }
     );
   }
 
