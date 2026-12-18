@@ -1,8 +1,17 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Market, MarketStatus } from "@/lib/api";
+import { TIME_ZONE_MODES, TIME_ZONE_MODE_LABELS, TimeZoneMode } from "@/lib/eventTime";
 import MarketCard from "./MarketCard";
 import { LoadingSkeleton } from "./LoadingSkeleton";
+import { UpcomingSchedule } from "./UpcomingSchedule";
+
+export type MarketListView = "cards" | "schedule";
+
+const VIEW_LABELS: Record<MarketListView, string> = {
+  cards: "Cards",
+  schedule: "Upcoming schedule",
+};
 
 export interface MarketListProps {
   markets: Market[];
@@ -15,6 +24,55 @@ export interface MarketListProps {
   isLoadingMore?: boolean;
   /** Called when the bottom sentinel enters the viewport */
   onLoadMore?: () => void;
+  /**
+   * Zone event times are shown in. When provided the toggle is controlled by
+   * the parent (pair it with `onTimeZoneModeChange`); otherwise the list keeps
+   * its own state. Display-only: it never changes the markets or API query.
+   */
+  timeZoneMode?: TimeZoneMode;
+  onTimeZoneModeChange?: (mode: TimeZoneMode) => void;
+  /** Initial layout; the user can switch between cards and the schedule. */
+  defaultView?: MarketListView;
+  /** Injectable clock for the upcoming schedule (tests). */
+  now?: Date;
+}
+
+interface SegmentedToggleProps<T extends string> {
+  label: string;
+  options: T[];
+  labels: Record<T, string>;
+  value: T;
+  onChange: (value: T) => void;
+}
+
+/** Group of toggle buttons; aria-pressed marks the active option. */
+function SegmentedToggle<T extends string>({
+  label,
+  options,
+  labels,
+  value,
+  onChange,
+}: SegmentedToggleProps<T>): JSX.Element {
+  return (
+    <div role="group" aria-label={label} className="inline-flex rounded-lg bg-gray-800 p-0.5">
+      {options.map((opt) => {
+        const active = opt === value;
+        return (
+          <button
+            key={opt}
+            type="button"
+            aria-pressed={active}
+            onClick={() => onChange(opt)}
+            className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+              active ? "bg-amber-500 text-black" : "text-gray-400 hover:text-white"
+            }`}
+          >
+            {labels[opt]}
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 const EMPTY_STATE_MESSAGES: Record<MarketStatus, string> = {
@@ -40,8 +98,20 @@ export function MarketList({
   hasMore = false,
   isLoadingMore = false,
   onLoadMore,
+  timeZoneMode,
+  onTimeZoneModeChange,
+  defaultView = "cards",
+  now,
 }: MarketListProps): JSX.Element {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const [localTzMode, setLocalTzMode] = useState<TimeZoneMode>("local");
+  const [view, setView] = useState<MarketListView>(defaultView);
+  const tzMode = timeZoneMode ?? localTzMode;
+
+  function changeTzMode(mode: TimeZoneMode) {
+    if (timeZoneMode === undefined) setLocalTzMode(mode);
+    onTimeZoneModeChange?.(mode);
+  }
 
   // Load the next page when the bottom sentinel scrolls into view.
   useEffect(() => {
@@ -94,11 +164,37 @@ export function MarketList({
 
   return (
     <div>
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {filtered.map((m) => (
-          <MarketCard key={m.id} market={m} showOdds={m.status === "Open"} />
-        ))}
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+        <SegmentedToggle
+          label="Market layout"
+          options={["cards", "schedule"] as MarketListView[]}
+          labels={VIEW_LABELS}
+          value={view}
+          onChange={setView}
+        />
+        <SegmentedToggle
+          label="Show event times in"
+          options={TIME_ZONE_MODES}
+          labels={TIME_ZONE_MODE_LABELS}
+          value={tzMode}
+          onChange={changeTzMode}
+        />
       </div>
+
+      {view === "schedule" ? (
+        <UpcomingSchedule markets={filtered} timeZoneMode={tzMode} now={now} />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {filtered.map((m) => (
+            <MarketCard
+              key={m.id}
+              market={m}
+              showOdds={m.status === "Open"}
+              timeZoneMode={tzMode}
+            />
+          ))}
+        </div>
+      )}
 
       {/* Infinite-scroll sentinel + bottom loading indicator */}
       <div ref={sentinelRef} className="flex justify-center py-6" aria-live="polite">

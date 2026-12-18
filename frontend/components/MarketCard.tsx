@@ -3,10 +3,13 @@ import { Market, MarketStatus } from "@/lib/api";
 import { MarketStatusBadge } from "./MarketStatusBadge";
 import { MarketOddsBar } from "./MarketOddsBar";
 import { CountdownTimer } from "./CountdownTimer";
+import { TimeZoneMode, formatEventDateTime, timeZoneLabel } from "@/lib/eventTime";
 
 export interface MarketCardProps {
   market: Market;
   showOdds?: boolean;
+  /** Zone event times are displayed in. Display-only; never alters market data. */
+  timeZoneMode?: TimeZoneMode;
 }
 
 /** Returns the bottom-section content for each market status */
@@ -85,7 +88,18 @@ function MarketCardFooter({ market }: { market: Market }): JSX.Element {
   }
 }
 
-export default function MarketCard({ market, showOdds = true }: MarketCardProps): JSX.Element {
+export default function MarketCard({
+  market,
+  showOdds = true,
+  timeZoneMode = "local",
+}: MarketCardProps): JSX.Element {
+  const scheduled = new Date(market.scheduledAt);
+  // Name the zone as of the fight date so DST shifts are reflected.
+  const zone = timeZoneLabel(
+    timeZoneMode,
+    Number.isNaN(scheduled.getTime()) ? undefined : scheduled
+  );
+
   return (
     <Link
       href={`/markets/${market.id}`}
@@ -100,12 +114,22 @@ export default function MarketCard({ market, showOdds = true }: MarketCardProps)
         <MarketStatusBadge status={market.status} />
       </div>
 
-      {/* Weight class + date */}
-      <p className="text-xs text-gray-500 mb-3">
-        {market.fighterA.weightClass} ·{" "}
+      {/* Weight class + fight start, labelled with the zone it is shown in */}
+      <p className="text-xs text-gray-500 mb-1">
+        {market.fighterA.weightClass} · Fight{" "}
         <time dateTime={market.scheduledAt}>
-          {new Date(market.scheduledAt).toLocaleDateString()}
-        </time>
+          {formatEventDateTime(market.scheduledAt, timeZoneMode)}
+        </time>{" "}
+        <span data-testid="market-card-tz" className="text-gray-400">
+          {zone}
+        </span>
+      </p>
+      <p className="text-xs text-gray-500 mb-3">
+        Bets close{" "}
+        <time dateTime={market.bettingEndsAt}>
+          {formatEventDateTime(market.bettingEndsAt, timeZoneMode)}
+        </time>{" "}
+        {zone}
       </p>
 
       {/* Status-specific footer */}

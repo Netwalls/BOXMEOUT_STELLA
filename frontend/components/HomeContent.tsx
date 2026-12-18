@@ -7,6 +7,7 @@ import { useMarkets } from "@/hooks/useMarkets";
 import { MarketFilterBar, STATUS_TABS, StatusTab, SortOption } from "@/components/MarketFilterBar";
 import { MarketList } from "@/components/MarketList";
 import { MarketStatus } from "@/lib/api";
+import type { TimeZoneMode } from "@/lib/eventTime";
 
 function parseStatusTab(value: string | null): StatusTab {
   if (STATUS_TABS.includes(value as StatusTab)) return value as StatusTab;
@@ -24,6 +25,9 @@ function HomeInner(): JSX.Element {
   const statusTab = parseStatusTab(searchParams.get("status"));
   const weightClass = searchParams.get("weightClass") ?? "";
   const [sort, setSort] = useState<SortOption>("newest");
+  // Display-only: deliberately not part of `filters`, so switching between
+  // local time and UTC never changes the API query or refetches markets.
+  const [timeZoneMode, setTimeZoneMode] = useState<TimeZoneMode>("local");
 
   // Build API filters — only pass status when it's not "All"
   const filters = useMemo(
@@ -108,11 +112,14 @@ function HomeInner(): JSX.Element {
         </div>
       )}
 
-      {/* Market grid — passes the filter so MarketList can show the right empty message */}
+      {/* Market grid / upcoming schedule — passes the filter so MarketList can show
+          the right empty message, and the shared time-zone mode for every card. */}
       <MarketList
         markets={markets}
         isLoading={isLoading}
         filter={statusTab !== "All" ? (statusTab as MarketStatus) : undefined}
+        timeZoneMode={timeZoneMode}
+        onTimeZoneModeChange={setTimeZoneMode}
       />
     </>
   );
