@@ -253,6 +253,24 @@ model EventLog {
   @@index([processedAt])
 }
 
+/// #1723 B-170: events whose schema version is newer than the decoder supports.
+/// Bounded: the oldest rows are evicted beyond QUARANTINE_MAX_ROWS (see indexer.service).
+/// Replay dedupe: one row per (txHash, eventType); later sightings do not overwrite it.
+model QuarantinedEvent {
+  id               Int      @id @default(autoincrement())
+  txHash           String
+  eventType        String
+  contractId       String
+  ledger           Int
+  schemaVersion    Int
+  supportedVersion Int
+  body             Json
+  quarantinedAt    DateTime @default(now())
+
+  @@unique([txHash, eventType])
+  @@index([quarantinedAt])
+}
+
 /// #1581: admin-managed outbound webhook endpoints for market events.
 model WebhookEndpoint {
   id         String            @id @default(uuid())

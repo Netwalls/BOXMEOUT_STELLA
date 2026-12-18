@@ -6,17 +6,42 @@ import * as betService from "./bet.service";
 import * as notificationService from "./notification.service";
 import { markBetClaimed } from "./bet.service";
 import { publishMarketEvent } from "../events/marketEvents";
+import { db } from "../db";
 import {
   indexerLedgerLag,
   indexerLastLedger,
   indexerEventProcessSeconds,
+  indexerEventsTotal,
+  indexerRetentionGap,
   observeSorobanRpc,
 } from "../metrics";
-import { checkpointLedgerForPage } from "./indexer.checkpoint";
+import {
+  checkpointLedgerForPage,
+  completeLedgersInPage,
+  detectRetentionGap,
+} from "./indexer.checkpoint";
 import { getRpcServer } from "../lib/soroban";
 
 /** Maximum events returned by one getEvents call. */
 const EVENTS_PAGE_LIMIT = 100;
+
+/**
+ * B-168 (#1721): how long to wait before re-checking the RPC retention window
+ * while a gap is open. Polling stays paused, so the checkpoint is not moved.
+ */
+const RETENTION_GAP_RECHECK_MS = 60_000;
+
+/**
+ * B-170 (#1723): highest event schema version this decoder understands.
+ * Events declaring a newer version are quarantined rather than decoded.
+ */
+export const SUPPORTED_EVENT_SCHEMA_VERSION = 1;
+
+/**
+ * B-170 (#1723): maximum quarantined rows kept. Beyond this, the oldest rows
+ * are evicted so the table cannot grow without bound. Eviction is logged.
+ */
+export const QUARANTINE_MAX_ROWS = 1_000;
 
 const logger = pino({ name: "indexer" });
 
@@ -73,7 +98,21 @@ export const CONTRACT_TOPIC_MAP: Record<string, string> = {
  * Returns the canonical name if known, or undefined if unknown.
  */
 export function normaliseEventType(rawType: string): string | undefined {
-  return CONTRACT_TOPIC_MAP[rawType];
+  // Own-property check: a plain lookup would return Object.prototype members
+  // (e.g. "constructor") for unknown topics.
+  return Object.prototype.hasOwnProperty.call(CONTRACT_TOPIC_MAP, rawType)
+    ? CONTRACT_TOPIC_MAP[rawType]
+    : undefined;
+}
+
+/**
+ * B-169 (#1722): bounded metric label for a raw on-chain topic. Returns the
+ * canonical name for known topics and "unknown" otherwise, so raw input never
+ * reaches a metric label.
+ */
+function eventTypeLabel(rawType: unknown): string {
+  if (typeof rawType !== "string") return "unknown";
+  return normaliseEventType(rawType) ?? "unknown";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -203,9 +242,29 @@ export async function startIndexer(): Promise<void> {
   let fromLedger = await getLastIndexedLedger();
   logger.info({ fromLedger }, "Indexer starting");
 
+  const network = process.env.STELLAR_NETWORK === "mainnet" ? "mainnet" : "testnet";
+
   while (!_stopRequested) {
     try {
       logger.debug({ fromLedger }, "Polling for events");
+
+      // B-168 (#1721): before polling, confirm the checkpoint is still inside the
+      // RPC retention window. If the RPC has pruned the ledgers we need, ordinary
+      // polling cannot close the gap. Pause, leave the checkpoint untouched for
+      // investigation, and re-check on a slower interval.
+      const health = await observeSorobanRpc("getHealth", () => server.getHealth());
+      const gap = detectRetentionGap(fromLedger, health.oldestLedger, network);
+      if (gap) {
+        indexerRetentionGap.inc();
+        logger.error(
+          { ...gap, requiredFromLedger: gap.checkpoint + 1 },
+          "Retention gap: checkpoint precedes the RPC's earliest retained ledger. " +
+            "Indexing paused; checkpoint preserved. Backfill from an archive before resuming."
+        );
+        backoff = 1000;
+        await sleep(RETENTION_GAP_RECHECK_MS);
+        continue;
+      }
 
       // Subscribe to ALL events — no contractIds filter.
       // The processLedger switch/case routes known event types and
@@ -244,7 +303,25 @@ export async function startIndexer(): Promise<void> {
         });
       }
 
-      for (const [ledgerSeq, events] of [...byLedger.entries()].sort((a, b) => a[0] - b[0])) {
+      // B-171 (#1724): a full page can cut its highest ledger short. Commit only
+      // the ledgers that are whole; the cut one is refetched on the next poll.
+      const pageLedgers = completeLedgersInPage(
+        [...byLedger.keys()],
+        eventsResponse.events.length,
+        EVENTS_PAGE_LIMIT
+      );
+      if (
+        eventsResponse.events.length >= EVENTS_PAGE_LIMIT &&
+        pageLedgers.length === 1
+      ) {
+        logger.warn(
+          { ledger: pageLedgers[0] },
+          "Full events page holds a single ledger; it may be truncated at the page limit"
+        );
+      }
+
+      for (const ledgerSeq of pageLedgers) {
+        const events = byLedger.get(ledgerSeq)!;
         // B-62: All writes (raw event persist, handler effects, cursor update)
         // happen inside a single processLedger transaction.
         await processLedger({ sequence: ledgerSeq, closedAt: events[0].ledgerClosedAt, events });
@@ -337,34 +414,71 @@ export async function saveLastIndexedLedger(ledger: number): Promise<void> {
  * a non-null processedAt, so retries are safe.
  */
 export async function processLedger(data: LedgerData): Promise<void> {
+  // Outcomes are collected inside the transaction and published only after it
+  // commits. A rolled-back ledger therefore never increments a success counter.
+  const outcomes: EventOutcome[] = [];
+
   await db.$transaction(async (tx) => {
+    outcomes.length = 0;
+
     for (const event of data.events) {
-      const existing = await tx.eventLog.findUnique({ where: { txHash: event.txHash } });
-      if (existing?.processedAt) continue;
+      const label = eventTypeLabel(event.type);
+
+      // B-170 (#1723) / B-169: events missing identity or a usable schema version
+      // are malformed. They are not persisted or decoded.
+      if (!isWellFormedEvent(event)) {
+        outcomes.push({ type: label, outcome: "malformed" });
+        logger.warn({ ledger: data.sequence }, "Malformed event skipped");
+        continue;
+      }
+
+      const existing = await tx.eventLog.findUnique({
+        where: { txHash_eventType: { txHash: event.txHash, eventType: event.type } },
+      });
+      if (existing?.processedAt) {
+        outcomes.push({ type: label, outcome: "skipped" });
+        continue;
+      }
+
+      const schemaVersion = readSchemaVersion(event.body) as number;
+      if (schemaVersion > SUPPORTED_EVENT_SCHEMA_VERSION) {
+        // Raw event is kept, but it is NOT marked processed, so a replay after a
+        // decoder update still picks it up. The quarantine row deduplicates replays.
+        await tx.eventLog.upsert({
+          where: { txHash_eventType: { txHash: event.txHash, eventType: event.type } },
+          update: {},
+          create: rawEventLogCreate(event, null),
+        });
+        await quarantineEvent(tx, event, schemaVersion);
+        outcomes.push({ type: label, outcome: "quarantined" });
+        logger.warn(
+          { txHash: event.txHash, eventType: event.type, schemaVersion, supported: SUPPORTED_EVENT_SCHEMA_VERSION },
+          "Event schema version is newer than supported; quarantined for review"
+        );
+        continue;
+      }
 
       await tx.eventLog.upsert({
-        where: { txHash: event.txHash },
+        where: { txHash_eventType: { txHash: event.txHash, eventType: event.type } },
         update: { processedAt: new Date() },
-        create: {
-          txHash: event.txHash,
-          type: event.type,
-          contractId: event.contractId,
-          ledger: event.ledger,
-          ledgerClosedAt: new Date(event.ledgerClosedAt),
-          body: event.body as object,
-          processedAt: new Date(),
-        },
+        create: rawEventLogCreate(event, new Date()),
       });
 
+      if (!normaliseEventType(event.type)) {
+        // Unknown topic: stored and marked, but no handler runs.
+        outcomes.push({ type: label, outcome: "skipped" });
+        await handleEvent(event, tx);
+        continue;
+      }
+
       // B-112: time each event, labelled by canonical type ("unknown" if unmapped).
-      const endTimer = indexerEventProcessSeconds.startTimer({
-        type: normaliseEventType(event.type) ?? "unknown",
-      });
+      const endTimer = indexerEventProcessSeconds.startTimer({ type: label });
       try {
         await handleEvent(event, tx);
       } finally {
         endTimer();
       }
+      outcomes.push({ type: label, outcome: "processed" });
     }
 
     await tx.indexerState.upsert({
@@ -373,6 +487,91 @@ export async function processLedger(data: LedgerData): Promise<void> {
       create: { id: 1, lastLedger: data.sequence },
     });
   });
+
+  for (const o of outcomes) {
+    indexerEventsTotal.inc({ type: o.type, outcome: o.outcome });
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// B-169 (#1722) / B-170 (#1723): event outcomes and quarantine helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface EventOutcome {
+  /** Bounded label: canonical event name or "unknown". */
+  type: string;
+  outcome: "processed" | "skipped" | "quarantined" | "malformed";
+}
+
+/** Only a positive integer schema version is accepted. Absent means version 1. */
+function readSchemaVersion(body: Record<string, unknown>): number | null {
+  const raw = body.schema_version ?? body.schemaVersion;
+  if (raw === undefined) return 1;
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 ? raw : null;
+}
+
+function isWellFormedEvent(event: SorobanEvent): boolean {
+  return (
+    typeof event.type === "string" &&
+    event.type.length > 0 &&
+    typeof event.txHash === "string" &&
+    event.txHash.length > 0 &&
+    typeof event.body === "object" &&
+    event.body !== null &&
+    !Array.isArray(event.body) &&
+    readSchemaVersion(event.body) !== null
+  );
+}
+
+function rawEventLogCreate(event: SorobanEvent, processedAt: Date | null) {
+  return {
+    txHash: event.txHash,
+    eventType: event.type,
+    contractId: event.contractId,
+    ledger: event.ledger,
+    ledgerClosedAt: new Date(event.ledgerClosedAt),
+    body: event.body as object,
+    processedAt,
+  };
+}
+
+/**
+ * B-170 (#1723): records a future-version event for inspection. Replays of the
+ * same (txHash, eventType) leave the first row untouched. The table is capped at
+ * QUARANTINE_MAX_ROWS; the oldest rows are evicted beyond that and the eviction
+ * is logged. Runs inside the ledger transaction, so it rolls back with it.
+ */
+async function quarantineEvent(
+  tx: PrismaClient,
+  event: SorobanEvent,
+  schemaVersion: number
+): Promise<void> {
+  await tx.quarantinedEvent.upsert({
+    where: { txHash_eventType: { txHash: event.txHash, eventType: event.type } },
+    update: {},
+    create: {
+      txHash: event.txHash,
+      eventType: event.type,
+      contractId: event.contractId,
+      ledger: event.ledger,
+      schemaVersion,
+      supportedVersion: SUPPORTED_EVENT_SCHEMA_VERSION,
+      body: event.body as object,
+    },
+  });
+
+  const overflow = (await tx.quarantinedEvent.count()) - QUARANTINE_MAX_ROWS;
+  if (overflow > 0) {
+    const stale = await tx.quarantinedEvent.findMany({
+      select: { id: true },
+      orderBy: { id: "asc" },
+      take: overflow,
+    });
+    await tx.quarantinedEvent.deleteMany({
+      where: { id: { in: stale.map((row) => row.id) } },
+    });
+    logger.warn({ evicted: stale.length, maxRows: QUARANTINE_MAX_ROWS }, "Quarantine cap reached; oldest rows evicted");
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
