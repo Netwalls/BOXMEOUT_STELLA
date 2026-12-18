@@ -2,89 +2,94 @@ import React from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import CreateMarketPage from "@/app/create/page";
-import { useWallet } from "@/hooks/useWallet";
-import { useCreateMarket } from "@/hooks/useCreateMarket";
-import { useToastProvider } from "@/components/ToastProvider";
+import type { CreateMarketFormData } from "@/components/CreateMarketForm";
 
-jest.mock("@/hooks/useWallet");
-jest.mock("@/hooks/useCreateMarket");
-jest.mock("@/components/ToastProvider");
+const mockAddToast = jest.fn();
+const mockPush = jest.fn();
+const mockCreateMarket = jest.fn();
+let mockWallet: { isConnected: boolean; address: string | null } = { isConnected: false, address: null };
+let mockSubmitResult: unknown;
+let mockDraftKey: string | null | undefined;
+
+jest.mock("next/navigation", () => ({ useRouter: () => ({ push: mockPush }) }));
+jest.mock("@/hooks/useWallet", () => ({ useWallet: () => mockWallet }));
+jest.mock("@/hooks/useCreateMarket", () => ({
+  useCreateMarket: () => ({ createMarket: mockCreateMarket, isLoading: false, error: null }),
+}));
+jest.mock("@/components/ToastProvider", () => ({ useToast: () => ({ addToast: mockAddToast }) }));
 jest.mock("@/components/WalletConnectButton", () => ({
-  WalletConnectButton: ({ onConnected }: { onConnected: (a: string) => void }) => (
-    <button onClick={() => onConnected("GADDR")}>Connect Wallet</button>
-  ),
+  WalletConnectButton: () => <button>Connect Wallet</button>,
 }));
 
-const push = jest.fn();
-jest.mock("next/navigation", () => ({ useRouter: () => ({ push }) }));
+const DATA = { fighterAName: "Tyson Fury", fighterBName: "Oleksandr Usyk" } as CreateMarketFormData;
 
-const baseWallet = {
-  address: null,
-  isConnected: false,
-  walletNotInstalled: false,
-  connect: jest.fn(),
-  disconnect: jest.fn(),
-  signTransaction: jest.fn(),
-};
+// The form (and its review step) is covered by its own tests; here we only
+// need the page's submit handler, invoked as if the user confirmed the review.
+jest.mock("@/components/CreateMarketForm", () => ({
+  CreateMarketForm: ({
+    onSubmit,
+    draftKey,
+  }: {
+    onSubmit: (d: CreateMarketFormData) => Promise<unknown>;
+    draftKey?: string | null;
+  }) => {
+    mockDraftKey = draftKey;
+    return (
+      <button
+        onClick={async () => {
+          mockSubmitResult = await onSubmit(DATA);
+        }}
+      >
+        Confirm reviewed market
+      </button>
+    );
+  },
+}));
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockWallet = { isConnected: false, address: null };
+  mockSubmitResult = undefined;
+  mockDraftKey = undefined;
+});
 
 describe("CreateMarketPage", () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
-    (useToastProvider as jest.Mock).mockReturnValue({ addToast: jest.fn(), toasts: [], removeToast: jest.fn() });
-  });
-
   it("shows connect prompt when wallet not connected", () => {
-    (useWallet as jest.Mock).mockReturnValue({ ...baseWallet });
-    (useCreateMarket as jest.Mock).mockReturnValue({ createMarket: jest.fn(), isLoading: false, error: null });
     render(<CreateMarketPage />);
     expect(screen.getByText(/Connect your wallet/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Connect Wallet/i })).toBeInTheDocument();
   });
 
-  it("shows form when wallet is connected", () => {
-    (useWallet as jest.Mock).mockReturnValue({ ...baseWallet, isConnected: true, address: "GADDR" });
-    (useCreateMarket as jest.Mock).mockReturnValue({ createMarket: jest.fn(), isLoading: false, error: null });
+  it("shows the form, scoping drafts to the connected account", () => {
+    mockWallet = { isConnected: true, address: "GADDR" };
     render(<CreateMarketPage />);
-    expect(screen.getByRole("button", { name: /Create Market/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /confirm reviewed market/i })).toBeInTheDocument();
+    expect(mockDraftKey).toBe("GADDR");
   });
 
-  it("navigates to market page and shows success toast on successful creation", async () => {
+  it("navigates to the market and toasts on success, reporting success to the form", async () => {
     const user = userEvent.setup();
-    const addToast = jest.fn();
-    (useToastProvider as jest.Mock).mockReturnValue({ addToast, toasts: [], removeToast: jest.fn() });
-    (useWallet as jest.Mock).mockReturnValue({ ...baseWallet, isConnected: true, address: "GADDR" });
-    (useCreateMarket as jest.Mock).mockReturnValue({
-      createMarket: jest.fn().mockResolvedValue("market-999"),
-      isLoading: false,
-      error: null,
-    });
-
+    mockWallet = { isConnected: true, address: "GADDR" };
+    mockCreateMarket.mockResolvedValue("market-999");
     render(<CreateMarketPage />);
-    await user.click(screen.getByRole("button", { name: /Create Market/i }));
 
-    await waitFor(() => {
-      expect(addToast).toHaveBeenCalledWith("Market created successfully!", "success");
-      expect(push).toHaveBeenCalledWith("/markets/market-999");
-    });
+    await user.click(screen.getByRole("button", { name: /confirm reviewed market/i }));
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith("/markets/market-999"));
+    expect(mockCreateMarket).toHaveBeenCalledWith(DATA);
+    expect(mockAddToast).toHaveBeenCalledWith("Market created successfully!", "success");
+    expect(mockSubmitResult).toBe(true);
   });
 
-  it("shows error toast on failed creation", async () => {
+  it("toasts the error and reports failure so the form keeps the draft", async () => {
     const user = userEvent.setup();
-    const addToast = jest.fn();
-    (useToastProvider as jest.Mock).mockReturnValue({ addToast, toasts: [], removeToast: jest.fn() });
-    (useWallet as jest.Mock).mockReturnValue({ ...baseWallet, isConnected: true, address: "GADDR" });
-    (useCreateMarket as jest.Mock).mockReturnValue({
-      createMarket: jest.fn().mockRejectedValue(new Error("Contract error")),
-      isLoading: false,
-      error: null,
-    });
-
+    mockWallet = { isConnected: true, address: "GADDR" };
+    mockCreateMarket.mockRejectedValue(new Error("Contract error"));
     render(<CreateMarketPage />);
-    await user.click(screen.getByRole("button", { name: /Create Market/i }));
 
-    await waitFor(() => {
-      expect(addToast).toHaveBeenCalledWith("Contract error", "error");
-    });
-    expect(push).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /confirm reviewed market/i }));
+
+    await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith("Contract error", "error"));
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(mockSubmitResult).toBe(false);
   });
 });

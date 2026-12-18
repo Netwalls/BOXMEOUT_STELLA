@@ -10,6 +10,7 @@ import { useClaimWinnings } from "@/hooks/useClaimWinnings";
 import { useClaimRefund } from "@/hooks/useClaimRefund";
 import { useToast } from "@/components/ToastProvider";
 import { ActivityFeed } from "@/components/ActivityFeed";
+import { PortfolioTotals } from "@/components/PortfolioTotals";
 import { useUserBets } from "@/hooks/useUserBets";
 import type { Bet, Market } from "@/lib/api";
 
@@ -273,7 +274,7 @@ export default function PortfolioPage() {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               <StatTile label="Total Staked" value={`${xlm(summary.totalStaked)} XLM`} />
               <StatTile label="Total Won" value={`${xlm(summary.totalWinnings)} XLM`} />
-              <StatTile label="Pending Claims" value={`${xlm(summary.pendingClaims)} XLM`} />
+              <StatTile label="Claimable Now" value={`${xlm(summary.pendingClaims)} XLM`} />
               <StatTile label="Net PnL" value={pnlLabel} valueClass={pnlClass} />
               <StatTile
                 label="ROI"
@@ -286,6 +287,15 @@ export default function PortfolioPage() {
                 valueClass={wr >= 0.5 ? "text-green-400" : "text-gray-300"}
               />
             </div>
+          )}
+
+          {bets.length > 0 && (
+            <section aria-labelledby="portfolio-totals-heading" className="space-y-3">
+              <h2 id="portfolio-totals-heading" className="text-lg font-semibold text-white">
+                Totals
+              </h2>
+              <PortfolioTotals bets={bets} markets={marketsMap} />
+            </section>
           )}
 
           <PortfolioTable bets={bets} markets={marketsMap} onClaimSuccess={refetch} />
