@@ -7,6 +7,9 @@ import { useMarkets } from "@/hooks/useMarkets";
 import { MarketFilterBar, STATUS_TABS, StatusTab, SortOption } from "@/components/MarketFilterBar";
 import { MarketList } from "@/components/MarketList";
 import { MarketStatus } from "@/lib/api";
+import { useWallet } from "@/hooks/useWallet";
+import { useWatchlist } from "@/hooks/useWatchlist";
+import { NETWORK } from "@/lib/stellar";
 
 function parseStatusTab(value: string | null): StatusTab {
   if (STATUS_TABS.includes(value as StatusTab)) return value as StatusTab;
@@ -35,6 +38,10 @@ function HomeInner(): JSX.Element {
   );
 
   const { markets, isLoading, error } = useMarkets(filters);
+
+  // Watchlist is scoped per network + wallet and stays in sync across tabs and views.
+  const { address } = useWallet();
+  const { watchlist, toggle: toggleWatch } = useWatchlist(NETWORK, address);
 
   // Build weight-class options from loaded markets
   const weightClasses = useMemo(() => {
@@ -113,6 +120,8 @@ function HomeInner(): JSX.Element {
         markets={markets}
         isLoading={isLoading}
         filter={statusTab !== "All" ? (statusTab as MarketStatus) : undefined}
+        watchlist={watchlist}
+        onToggleWatch={toggleWatch}
       />
     </>
   );

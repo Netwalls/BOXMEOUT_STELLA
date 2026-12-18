@@ -17,6 +17,11 @@ import {
   startRetentionService,
   stopRetentionService,
 } from "./services/retention.service";
+import {
+  configuredWorkerRoles,
+  markWorkerStarting,
+  markWorkerStopped,
+} from "./lib/worker-registry";
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 
@@ -24,12 +29,42 @@ const PORT = config.PORT;
 
 const app = createApp();
 
+// B-163: background worker roles this process runs (WORKER_ROLES). GET /ready
+// reports each one as starting, running or stopped; an empty list means an
+// API-only deployment with no required workers.
+const workerRoles = configuredWorkerRoles();
+for (const role of workerRoles) markWorkerStarting(role);
+logger.info(
+  { workerRoles: workerRoles.length ? workerRoles : "none (API-only)" },
+  "Configured background worker roles"
+);
+
+function startWorkers(): void {
+  if (workerRoles.includes("resolution")) {
+    startResolutionService().catch((err) => {
+      markWorkerStopped("resolution", err);
+      logger.error({ err }, "Failed to start resolution service");
+    });
+  }
+  if (workerRoles.includes("webhook")) {
+    try {
+      startWebhookWorker();
+    } catch (err) {
+      markWorkerStopped("webhook", err);
+      logger.error({ err }, "Failed to start webhook worker");
+    }
+  }
+  if (workerRoles.includes("retention")) {
+    startRetentionService().catch((err) => {
+      markWorkerStopped("retention", err);
+      logger.error({ err }, "Failed to start retention service");
+    });
+  }
+}
+
 const server = app.listen(PORT, () => {
   logger.info(`Server running on port ${PORT}`);
-  startResolutionService().catch((err) =>
-    logger.error({ err }, "Failed to start resolution service")
-  );
-  startWebhookWorker();
+  startWorkers();
 });
 
 // ─── Graceful shutdown ────────────────────────────────────────────────────────
@@ -70,8 +105,10 @@ async function shutdown(signal: string): Promise<void> {
     logger.info("HTTP server closed");
 
     // 2. Remove the repeatable lifecycle jobs and close their worker.
-    await stopResolutionService();
-    logger.info("Resolution service stopped");
+    if (workerRoles.includes("resolution")) {
+      await stopResolutionService();
+      logger.info("Resolution service stopped");
+    }
 
     // 2a. Stop the outbound webhook worker (in-flight deliveries finish first).
     await stopWebhookWorker();

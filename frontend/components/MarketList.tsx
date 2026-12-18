@@ -15,6 +15,10 @@ export interface MarketListProps {
   isLoadingMore?: boolean;
   /** Called when the bottom sentinel enters the viewport */
   onLoadMore?: () => void;
+  /** Market ids on the visitor's watchlist */
+  watchlist?: string[];
+  /** Enables per-card watch toggles when provided */
+  onToggleWatch?: (marketId: string) => void;
 }
 
 const EMPTY_STATE_MESSAGES: Record<MarketStatus, string> = {
@@ -40,6 +44,8 @@ export function MarketList({
   hasMore = false,
   isLoadingMore = false,
   onLoadMore,
+  watchlist,
+  onToggleWatch,
 }: MarketListProps): JSX.Element {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
@@ -96,7 +102,13 @@ export function MarketList({
     <div>
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {filtered.map((m) => (
-          <MarketCard key={m.id} market={m} showOdds={m.status === "Open"} />
+          <MarketCard
+            key={m.id}
+            market={m}
+            showOdds={m.status === "Open"}
+            isWatched={watchlist?.includes(m.id)}
+            onToggleWatch={onToggleWatch}
+          />
         ))}
       </div>
 

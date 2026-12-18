@@ -13,6 +13,7 @@ import { MarketStatusBadge } from "@/components/MarketStatusBadge";
 import { CountdownTimer } from "@/components/CountdownTimer";
 import { DisputeModal } from "@/components/DisputeModal";
 import { LoadingSkeleton } from "@/components/LoadingSkeleton";
+import { LiveConnectionNotice } from "@/components/ActivityFeed";
 import { ResolutionTimeline } from "@/components/ResolutionTimeline";
 import { getResolutionStage } from "@/lib/resolution";
 import { truncateAddress, stellarExpertContractUrl } from "@/lib/stellar";
@@ -81,7 +82,13 @@ export function MarketDetailClient({
   ];
   const hasPosition = Boolean(address && bets.some((b) => b.bettor === address));
 
-  const { poolA: livePoolA, poolB: livePoolB } = useMarketEvents(marketId, {
+  const {
+    poolA: livePoolA,
+    poolB: livePoolB,
+    connectionStatus,
+    reconnectAttempts,
+    retry: retryLiveConnection,
+  } = useMarketEvents(marketId, {
     hasPosition,
     initialStatus: m.status,
     marketTitle: `${m.fighterA.name} vs ${m.fighterB.name}`,
@@ -187,6 +194,13 @@ export function MarketDetailClient({
           Share
         </button>
       </div>
+
+      {/* Live activity connection: reconnect status and manual retry */}
+      <LiveConnectionNotice
+        status={connectionStatus}
+        reconnectAttempts={reconnectAttempts}
+        onRetry={retryLiveConnection}
+      />
 
       {/* Contract */}
       <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">

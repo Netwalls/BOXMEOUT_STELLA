@@ -48,6 +48,7 @@ import {
 } from "../metrics";
 import { getRpcServer } from "../lib/soroban";
 import { withTimeout } from "../lib/timeout";
+import { trackWorker } from "../lib/worker-registry";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -558,6 +559,8 @@ export async function startResolutionService(): Promise<void> {
     lifecycleWorker.on("failed", (job, err) => {
       logger.error({ err, job: job?.name }, "lifecycle job failed");
     });
+    // B-163: report this worker's lifecycle to GET /ready.
+    trackWorker("resolution", lifecycleWorker);
   }
 
   logger.info(
