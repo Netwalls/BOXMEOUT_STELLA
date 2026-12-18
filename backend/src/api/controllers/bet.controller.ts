@@ -3,7 +3,7 @@ import { BetSide } from "@prisma/client";
 import { z } from "zod";
 import { logger } from "../../logger";
 import * as betService from "../../services/bet.service";
-import { ok, fail } from "../response";
+import { ok, fail, toAtomicString } from "../response";
 import { pageQuerySchema } from "../schemas/pagination";
 
 // ─── Validation schemas ───────────────────────────────────────────────────────
@@ -159,6 +159,14 @@ const leaderboardQuerySchema = z.object({
  * Ranks bettors for the requested window. Responds with the ranked entries array
  * (see frontend/lib/api.ts fetchLeaderboard). When another page exists the
  * `X-Next-Cursor` response header carries the cursor to pass back as `cursor`.
+ *
+ * Ranking (#1737): `rank` is unique and ordinal. Equal primary scores are ordered
+ * by the secondary keys in bet.service.ts, then by bettor address. The
+ * `X-Rank-Tie-Policy` header states the policy ("ordinal").
+ *
+ * Serialization (#1740): realisedProfit, totalStaked and totalPayout are atomic
+ * units. They are sent as exact decimal strings, because they can exceed the
+ * JavaScript safe integer range and realisedProfit can be negative.
  */
 export async function getLeaderboardHandler(req: Request, res: Response): Promise<void> {
   const parsed = leaderboardQuerySchema.safeParse(req.query);
@@ -192,7 +200,16 @@ export async function getLeaderboardHandler(req: Request, res: Response): Promis
     if (result.nextCursor) {
       res.setHeader("X-Next-Cursor", result.nextCursor);
     }
-    res.status(200).json(result.entries);
+    res.setHeader("X-Rank-Tie-Policy", result.tiePolicy);
+    // bigint values cannot go through JSON.stringify, so money fields are sent as strings.
+    res.status(200).json(
+      result.entries.map((entry) => ({
+        ...entry,
+        realisedProfit: toAtomicString(entry.realisedProfit),
+        totalStaked: toAtomicString(entry.totalStaked),
+        totalPayout: toAtomicString(entry.totalPayout),
+      })),
+    );
   } catch (err) {
     logger.error({ err }, "getLeaderboardHandler failed");
     res.status(500).json({ error: "Internal server error" });
