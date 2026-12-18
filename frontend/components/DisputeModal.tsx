@@ -7,12 +7,11 @@ import { buildSorobanInvocation, submitTransaction, str } from "@/lib/stellar";
 import { useWallet } from "@/hooks/useWallet";
 import { useToast } from "@/components/ToastProvider";
 import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
+import { getDisputeEligibility } from "@/lib/resolution";
 
 /** Soroban contract maximum for the dispute reason string. */
 const MAX_REASON_CHARS = 256;
 const MIN_REASON_CHARS = 20;
-/** 24-hour dispute window in seconds. */
-const DISPUTE_WINDOW_SEC = 86400;
 
 export interface DisputeModalProps {
   market: Market;
@@ -38,16 +37,16 @@ export function DisputeModal({
   const { addToast: showToast } = useToast();
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  // Compute dispute window end timestamp (seconds since epoch)
-  // Uses scheduledAt as proxy for resolvedAt since Market type has no resolvedAt field.
-  const resolvedAtSec = Math.floor(new Date(market.scheduledAt).getTime() / 1000);
-  const windowEndSec = resolvedAtSec + DISPUTE_WINDOW_SEC;
-
+  const eligibility = getDisputeEligibility(market, {
+    hasWallet: Boolean(address),
+    userBetCount: userBets.length,
+  });
+  const windowEndSec = Math.floor(eligibility.windowEndsAtMs / 1000);
   const withinWindow =
-    market.status === "Resolved" && Date.now() < windowEndSec * 1000;
+    eligibility.reason !== "not-resolved" && eligibility.reason !== "window-closed";
 
   const hasUserBets = userBets.length > 0;
-  const canSubmit = withinWindow && hasUserBets && !isSubmitting;
+  const canSubmit = eligibility.eligible && !isSubmitting;
 
   const handleClose = useCallback(() => {
     setReason("");
@@ -158,13 +157,13 @@ export function DisputeModal({
         </div>
 
         <p id="dispute-modal-desc" className="text-sm text-gray-400">
-          If you believe the reported outcome is incorrect, submit a dispute with a detailed
-          reason. Disputes must be raised within 24 hours of resolution.
+          If you believe the reported outcome is incorrect, submit a dispute with a detailed reason.
+          Disputes must be raised within 24 hours of resolution.
         </p>
 
-        {!hasUserBets && (
+        {!eligibility.eligible && eligibility.message && (
           <p className="text-sm text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-md px-3 py-2">
-            You must have placed a bet in this market to file a dispute.
+            {eligibility.message}
           </p>
         )}
 
@@ -190,7 +189,7 @@ export function DisputeModal({
               className={`w-full rounded-md border bg-gray-800 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-amber-500 ${
                 isOverLimit ? "border-red-500" : "border-gray-700"
               }`}
-              disabled={isSubmitting || !hasUserBets}
+              disabled={isSubmitting || !eligibility.eligible}
               aria-describedby="reason-counter"
             />
 
@@ -198,11 +197,7 @@ export function DisputeModal({
             <p
               id="reason-counter"
               className={`mt-1 text-xs text-right ${
-                isOverLimit
-                  ? "text-red-400"
-                  : charsLeft < 30
-                  ? "text-amber-400"
-                  : "text-gray-500"
+                isOverLimit ? "text-red-400" : charsLeft < 30 ? "text-amber-400" : "text-gray-500"
               }`}
             >
               {isOverLimit ? `${Math.abs(charsLeft)} over limit` : `${charsLeft} remaining`}
