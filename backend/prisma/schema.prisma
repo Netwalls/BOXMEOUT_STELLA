@@ -151,6 +151,13 @@ model OracleResult {
   source      String
   reportedAt  DateTime @default(now())
   confirmed   Boolean  @default(false)
+  // B-180 (#1733): provider update timestamp of the candidate. Null when the
+  // provider sent no update metadata; such a candidate is never replaced.
+  providerReportedAt DateTime?
+  // B-182 (#1735): quorum policy in force when this decision was confirmed.
+  // Null for decisions recorded before snapshots existed.
+  quorumThreshold       Int?
+  quorumAgreeingReports Int?
 }
 
 // B-143 (#1579): every individual oracle report. OracleResult stays the single

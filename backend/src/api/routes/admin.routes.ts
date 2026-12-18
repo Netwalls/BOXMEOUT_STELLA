@@ -93,6 +93,21 @@ router.get("/markets/:id/oracle-reports", async (req, res) => {
   }
 });
 
+// B-181 (#1734): quorum counts per outcome, threshold and decision policy for a market.
+router.get("/markets/:id/oracle-quorum", async (req, res) => {
+  try {
+    const status = await oracleService.getOracleQuorumStatus(req.params.id);
+    if (!status) {
+      fail(res, 404, "NOT_FOUND", "Market not found");
+      return;
+    }
+    ok(res, status);
+  } catch (err) {
+    logger.error({ err }, "getOracleQuorumStatus failed");
+    fail(res, 500, "INTERNAL_ERROR", "Internal server error");
+  }
+});
+
 // Oracle address management (Issue #455)
 router.get("/oracles", getAllOraclesHandler);
 router.post("/oracles", oracleWriteLimiter, validate({ body: createOracleBody }), createOracleHandler);
