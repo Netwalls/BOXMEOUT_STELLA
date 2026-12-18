@@ -22,6 +22,9 @@ function getPastDate(daysAgo: number): string {
 }
 
 describe("CreateMarketForm validation", () => {
+  // Drafts autosave to sessionStorage; keep tests independent.
+  beforeEach(() => sessionStorage.clear());
+
   it("formatUtcPreview converts datetime-local strings to ISO UTC format", () => {
     expect(formatUtcPreview("")).toBeNull();
     expect(formatUtcPreview("invalid-date")).toBeNull();
@@ -29,9 +32,9 @@ describe("CreateMarketForm validation", () => {
     expect(preview).toMatch(/^2026-12-01T\d{2}:30:00Z$/);
   });
 
-  it("renders with Submit disabled initially", () => {
+  it("renders with Review disabled initially", () => {
     render(<CreateMarketForm onSubmit={jest.fn()} />);
-    const submitBtn = screen.getByRole("button", { name: /create market/i });
+    const submitBtn = screen.getByRole("button", { name: /review market/i });
     expect(submitBtn).toBeDisabled();
   });
 
@@ -104,7 +107,7 @@ describe("CreateMarketForm validation", () => {
     const handleSubmit = jest.fn().mockResolvedValue(undefined);
     render(<CreateMarketForm onSubmit={handleSubmit} />);
 
-    const submitBtn = screen.getByRole("button", { name: /create market/i });
+    const submitBtn = screen.getByRole("button", { name: /review market/i });
     expect(submitBtn).toBeDisabled();
 
     // Fill Fighter A
@@ -128,7 +131,10 @@ describe("CreateMarketForm validation", () => {
       expect(submitBtn).not.toBeDisabled();
     });
 
+    // #1698 — the review step comes first; nothing is submitted yet.
     await user.click(submitBtn);
+    expect(handleSubmit).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /^create market$/i }));
 
     expect(handleSubmit).toHaveBeenCalledTimes(1);
     expect(handleSubmit).toHaveBeenCalledWith(

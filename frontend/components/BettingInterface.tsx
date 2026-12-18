@@ -6,6 +6,87 @@ import { Bet, BetSide, Market } from "@/lib/api";
 import { BetAmountInput } from "./BetAmountInput";
 import { usePlaceBet } from "@/hooks/usePlaceBet";
 import { useToast } from "@/components/ToastProvider";
+import {
+  formatBps,
+  usePoolShareEstimate,
+  type MarketPools,
+  type PoolShareEstimate,
+  type PoolSplit,
+} from "@/hooks/usePayoutEstimate";
+
+/** Parses the market's string pools; null when either can't be read. */
+function readPools(market: Market): MarketPools | null {
+  try {
+    return { poolA: BigInt(market.poolA), poolB: BigInt(market.poolB) };
+  } catch {
+    return null;
+  }
+}
+
+/** Stake in stroops from the entered XLM amount; null when not a positive number. */
+function toStroops(amount: string): bigint | null {
+  const parsed = parseFloat(amount);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return BigInt(Math.round(parsed * 1e7));
+}
+
+function SplitText({ market, split }: { market: Market; split: PoolSplit }) {
+  return (
+    <span className="tabular-nums">
+      {market.fighterA.name} {formatBps(split.aBps)} · {market.fighterB.name} {formatBps(split.bBps)}
+    </span>
+  );
+}
+
+/**
+ * #1690 — the current pool split next to the estimated split after the
+ * selected bet. Empty pools and missing inputs show text, never NaN.
+ */
+function PoolSharePreview({
+  market,
+  poolShares,
+}: {
+  market: Market;
+  poolShares: PoolShareEstimate;
+}): JSX.Element {
+  return (
+    <dl className="rounded-lg bg-gray-900/60 p-3 text-sm text-gray-300 space-y-1" data-testid="pool-shares">
+      <div className="flex flex-wrap justify-between gap-x-2">
+        <dt>Current pool split</dt>
+        <dd className="text-white" data-testid="pool-current">
+          {!poolShares.available ? (
+            <span className="text-gray-400">Unavailable</span>
+          ) : poolShares.current ? (
+            <SplitText market={market} split={poolShares.current} />
+          ) : (
+            <span className="text-gray-400">No bets yet</span>
+          )}
+        </dd>
+      </div>
+      <div className="flex flex-wrap justify-between gap-x-2">
+        <dt>
+          After your bet <span className="text-xs text-gray-500">(estimate)</span>
+        </dt>
+        <dd className="text-amber-300" data-testid="pool-after">
+          {!poolShares.available ? (
+            <span className="text-gray-400">Unavailable</span>
+          ) : poolShares.afterBet ? (
+            <>
+              ≈ <SplitText market={market} split={poolShares.afterBet} />
+            </>
+          ) : (
+            <span className="text-gray-400">Pick a fighter and enter a stake</span>
+          )}
+        </dd>
+      </div>
+      {poolShares.afterBet && (
+        <p className="text-xs text-gray-500">
+          Estimate only. Other bets placed before yours confirms will change the final split.
+        </p>
+      )}
+    </dl>
+  );
+}
 
 export interface BettingInterfaceProps {
   market: Market;
@@ -46,6 +127,7 @@ interface BetFormBodyProps {
   headingId: string;
   sideGroupId: string;
   estimate: FeeEstimate | null;
+  poolShares: PoolShareEstimate;
 }
 
 const focusRing =
@@ -64,6 +146,7 @@ function BetFormBody({
   headingId,
   sideGroupId,
   estimate,
+  poolShares,
 }: BetFormBodyProps) {
   return (
     <section aria-labelledby={headingId} className="space-y-4">
@@ -181,6 +264,8 @@ function BetFormBody({
         </div>
       </div>
 
+      <PoolSharePreview market={market} poolShares={poolShares} />
+
       <button
         type="button"
         onClick={onSubmit}
@@ -279,6 +364,10 @@ export function BettingInterface({ market, onBetPlaced }: BettingInterfaceProps)
     return { stake, protocolFee, networkFee, total, payout };
   }, [debouncedAmount]);
 
+  // Reuses the same debounced stake as the fee preview above.
+  const pools = useMemo(() => readPools(market), [market]);
+  const poolShares = usePoolShareEstimate(pools, side, toStroops(debouncedAmount));
+
   const handleSubmit = useCallback(async () => {
     if (!side || !amount || allDisabled) return;
     const xlmUnits = BigInt(Math.round(parseFloat(amount) * 1e7));
@@ -328,6 +417,7 @@ export function BettingInterface({ market, onBetPlaced }: BettingInterfaceProps)
     marketClosed,
     onSubmit: handleSubmit,
     estimate,
+    poolShares,
   };
 
   return (
