@@ -97,8 +97,8 @@ pub fn treasury_movement_category(topic: &Symbol) -> Option<TreasuryMovementCate
 
 /// Emits a `market_created` event when a new market is deployed.
 ///
-/// Topics: `(Symbol("market_created"), market_id)`
-/// Data:   `(contract_address, match_id)`
+/// Topics: `(Symbol("market_created"), market_id: u64)`
+/// Data:   `(contract_address: Address, match_id: String)`
 pub fn emit_market_created(env: &Env, market_id: u64, contract_address: Address, match_id: String) {
     let topics = (Symbol::new(env, "market_created"), market_id);
     env.events().publish(topics, (contract_address, match_id));
@@ -106,7 +106,7 @@ pub fn emit_market_created(env: &Env, market_id: u64, contract_address: Address,
 
 /// Emits a `market_locked` event when betting is closed.
 ///
-/// Topics: `(Symbol("market_locked"), market_id)`
+/// Topics: `(Symbol("market_locked"), market_id: u64)`
 /// Data:   `locked_at: u64`
 pub fn emit_market_locked(env: &Env, market_id: u64, locked_at: u64) {
     let topics = (Symbol::new(env, "market_locked"), market_id);
@@ -115,8 +115,8 @@ pub fn emit_market_locked(env: &Env, market_id: u64, locked_at: u64) {
 
 /// Emits a `market_resolved` event when an oracle submits a final outcome.
 ///
-/// Topics: `(Symbol("market_resolved"), market_id)`
-/// Data:   `(outcome, resolution_time)`
+/// Topics: `(Symbol("market_resolved"), market_id: u64)`
+/// Data:   `(outcome: Outcome, resolution_time: u64)`
 pub fn emit_market_resolved(env: &Env, market_id: u64, outcome: Outcome, resolution_time: u64) {
     let topics = (Symbol::new(env, "market_resolved"), market_id);
     env.events().publish(topics, (outcome, resolution_time));
@@ -124,7 +124,7 @@ pub fn emit_market_resolved(env: &Env, market_id: u64, outcome: Outcome, resolut
 
 /// Emits a `bet_placed` event when a bettor places a bet.
 ///
-/// Topics: `(Symbol("bet_placed"), market_id)`
+/// Topics: `(Symbol("bet_placed"), market_id: u64)`
 /// Data:   `BetRecord`
 pub fn emit_bet_placed(env: &Env, market_id: u64, bet: BetRecord) {
     let topics = (Symbol::new(env, "bet_placed"), market_id);
@@ -133,7 +133,7 @@ pub fn emit_bet_placed(env: &Env, market_id: u64, bet: BetRecord) {
 
 /// Emits a `winnings_claimed` event when a winner claims their payout.
 ///
-/// Topics: `(Symbol("winnings_claimed"), market_id)`
+/// Topics: `(Symbol("winnings_claimed"), market_id: u64)`
 /// Data:   `ClaimReceipt`
 pub fn emit_winnings_claimed(env: &Env, market_id: u64, receipt: ClaimReceipt) {
     let topics = (Symbol::new(env, "winnings_claimed"), market_id);
@@ -142,8 +142,8 @@ pub fn emit_winnings_claimed(env: &Env, market_id: u64, receipt: ClaimReceipt) {
 
 /// Emits a `refund_claimed` event when a bettor claims a refund on a cancelled market.
 ///
-/// Topics: `(Symbol("refund_claimed"), market_id)`
-/// Data:   `(bettor, bet_id, amount)`
+/// Topics: `(Symbol("refund_claimed"), market_id: u64)`
+/// Data:   `(bettor: Address, bet_id: Bytes, amount: i128)`
 pub fn emit_refund_claimed(
     env: &Env,
     market_id: u64,
@@ -157,7 +157,7 @@ pub fn emit_refund_claimed(
 
 /// Emits a `market_cancelled` event when a market is cancelled.
 ///
-/// Topics: `(Symbol("market_cancelled"), market_id)`
+/// Topics: `(Symbol("market_cancelled"), market_id: u64)`
 /// Data:   `reason: String`
 pub fn emit_market_cancelled(env: &Env, market_id: u64, reason: String) {
     let topics = (Symbol::new(env, "market_cancelled"), market_id);
@@ -166,7 +166,7 @@ pub fn emit_market_cancelled(env: &Env, market_id: u64, reason: String) {
 
 /// Emits a `market_disputed` event when a resolved market is placed under review.
 ///
-/// Topics: `(Symbol("market_disputed"), market_id)`
+/// Topics: `(Symbol("market_disputed"), market_id: u64)`
 /// Data:   `reason: String`
 pub fn emit_market_disputed(env: &Env, market_id: u64, reason: String) {
     let topics = (Symbol::new(env, "market_disputed"), market_id);
@@ -175,8 +175,8 @@ pub fn emit_market_disputed(env: &Env, market_id: u64, reason: String) {
 
 /// Emits a `resolution_disputed` event when a resolution is disputed.
 ///
-/// Topics: `(Symbol("resolution_disputed"), market_id)`
-/// Data:   `(disputer, reason: Bytes)`
+/// Topics: `(Symbol("resolution_disputed"), market_id: u64)`
+/// Data:   `(disputer: Address, reason: Bytes)`
 pub fn emit_resolution_disputed(env: &Env, market_id: u64, disputer: Address, reason: Bytes) {
     let topics = (Symbol::new(env, "resolution_disputed"), market_id);
     env.events().publish(topics, (disputer, reason));
@@ -184,7 +184,7 @@ pub fn emit_resolution_disputed(env: &Env, market_id: u64, disputer: Address, re
 
 /// Emits a `resolution_finalized` event once a resolution can no longer be disputed.
 ///
-/// Topics: `(Symbol("resolution_finalized"), market_id)`
+/// Topics: `(Symbol("resolution_finalized"), market_id: u64)`
 /// Data:   `finalized_at: u64`
 pub fn emit_resolution_finalized(env: &Env, market_id: u64, finalized_at: u64) {
     let topics = (Symbol::new(env, "resolution_finalized"), market_id);
@@ -193,7 +193,7 @@ pub fn emit_resolution_finalized(env: &Env, market_id: u64, finalized_at: u64) {
 
 /// Emits a `dispute_resolved` event when an admin finalises a disputed outcome.
 ///
-/// Topics: `(Symbol("dispute_resolved"), market_id)`
+/// Topics: `(Symbol("dispute_resolved"), market_id: u64)`
 /// Data:   `final_outcome: Outcome`
 pub fn emit_dispute_resolved(env: &Env, market_id: u64, final_outcome: Outcome) {
     let topics = (Symbol::new(env, "dispute_resolved"), market_id);
@@ -203,7 +203,7 @@ pub fn emit_dispute_resolved(env: &Env, market_id: u64, final_outcome: Outcome) 
 /// Emits an `admin_transferred` event when admin privileges change hands.
 ///
 /// Topics: `(Symbol("admin_transferred"),)`
-/// Data:   `(old_admin, new_admin)`
+/// Data:   `(old_admin: Address, new_admin: Address)`
 pub fn emit_admin_transferred(env: &Env, old_admin: Address, new_admin: Address) {
     let topics = (Symbol::new(env, "admin_transferred"),);
     env.events().publish(topics, (old_admin, new_admin));
@@ -212,7 +212,7 @@ pub fn emit_admin_transferred(env: &Env, old_admin: Address, new_admin: Address)
 /// Emits a `fee_deposited` event when a market deposits fees into the treasury.
 ///
 /// Topics: `(Symbol("fee_deposited"),)`
-/// Data:   `(market, token, amount)`
+/// Data:   `(market: Address, token: Address, amount: i128)`
 pub fn emit_fee_deposited(env: &Env, market: Address, token: Address, amount: i128) {
     let topics = (Symbol::new(env, "fee_deposited"),);
     env.events().publish(topics, (market, token, amount));
@@ -221,7 +221,7 @@ pub fn emit_fee_deposited(env: &Env, market: Address, token: Address, amount: i1
 /// Emits a `bet_deposited` event when a market escrows a bettor's stake in the treasury.
 ///
 /// Topics: `(Symbol("bet_deposited"),)`
-/// Data:   `(market, bettor, market_id, amount)`
+/// Data:   `(market: Address, bettor: Address, market_id: Bytes, amount: i128)`
 pub fn emit_bet_deposited(
     env: &Env,
     market: Address,
@@ -241,7 +241,7 @@ pub fn emit_bet_deposited(
 /// movements. `token` is the explicit unit of `amount`.
 ///
 /// Topics: `(Symbol("fee_withdrawn"),)`
-/// Data:   `(token, amount, destination)`
+/// Data:   `(token: Address, amount: i128, destination: Address)`
 pub fn emit_fee_withdrawn(env: &Env, token: Address, amount: i128, destination: Address) {
     let topics = (Symbol::new(env, "fee_withdrawn"),);
     env.events().publish(topics, (token, amount, destination));
@@ -254,7 +254,7 @@ pub fn emit_fee_withdrawn(env: &Env, token: Address, amount: i128, destination: 
 /// fee withdrawals. `token` is the explicit unit of `amount`.
 ///
 /// Topics: `(Symbol("emergency_drain"),)`
-/// Data:   `(token, amount, admin)`
+/// Data:   `(token: Address, amount: i128, admin: Address)`
 pub fn emit_emergency_drain(env: &Env, token: Address, amount: i128, admin: Address) {
     let topics = (Symbol::new(env, "emergency_drain"),);
     env.events().publish(topics, (token, amount, admin));
@@ -282,7 +282,7 @@ pub fn emit_fee_withdrawn_optional(
 /// Emits a `config_updated` event when a configuration parameter is changed.
 ///
 /// Topics: `(Symbol("config_updated"),)`
-/// Data:   `(param_name, new_value)`
+/// Data:   `(param_name: String, new_value: i128)`
 pub fn emit_config_updated(env: &Env, param_name: String, new_value: i128) {
     let topics = (Symbol::new(env, "config_updated"),);
     env.events().publish(topics, (param_name, new_value));
@@ -291,7 +291,7 @@ pub fn emit_config_updated(env: &Env, param_name: String, new_value: i128) {
 /// Emits a `daily_limit_updated` event when the treasury daily withdrawal limit changes.
 ///
 /// Topics: `(Symbol("daily_limit_updated"),)`
-/// Data:   `(old_limit, new_limit)`
+/// Data:   `(old_limit: i128, new_limit: i128)`
 pub fn emit_daily_limit_updated(env: &Env, old_limit: i128, new_limit: i128) {
     let topics = (Symbol::new(env, "daily_limit_updated"),);
     env.events().publish(topics, (old_limit, new_limit));
@@ -299,8 +299,8 @@ pub fn emit_daily_limit_updated(env: &Env, old_limit: i128, new_limit: i128) {
 
 /// Emits a `conflicting_oracle_report` event when two oracles disagree on the outcome.
 ///
-/// Topics: `(Symbol("conflicting_oracle_report"), market_id)`
-/// Data:   `oracle_address`
+/// Topics: `(Symbol("conflicting_oracle_report"), market_id: u64)`
+/// Data:   `oracle_address: Address`
 pub fn emit_conflicting_oracle_report(env: &Env, market_id: u64, oracle_address: Address) {
     let topics = (Symbol::new(env, "conflicting_oracle_report"), market_id);
     env.events().publish(topics, oracle_address);
@@ -309,7 +309,7 @@ pub fn emit_conflicting_oracle_report(env: &Env, market_id: u64, oracle_address:
 /// Emits an `oracle_added` event when an oracle is added to the factory whitelist.
 ///
 /// Topics: `(Symbol("oracle_added"),)`
-/// Data:   `oracle`
+/// Data:   `oracle: Address`
 pub fn emit_oracle_added(env: &Env, oracle: Address) {
     let topics = (Symbol::new(env, "oracle_added"),);
     env.events().publish(topics, oracle);
@@ -318,7 +318,7 @@ pub fn emit_oracle_added(env: &Env, oracle: Address) {
 /// Emits an `oracle_removed` event when an oracle is removed from the factory whitelist.
 ///
 /// Topics: `(Symbol("oracle_removed"),)`
-/// Data:   `oracle`
+/// Data:   `oracle: Address`
 pub fn emit_oracle_removed(env: &Env, oracle: Address) {
     let topics = (Symbol::new(env, "oracle_removed"),);
     env.events().publish(topics, oracle);
@@ -327,7 +327,7 @@ pub fn emit_oracle_removed(env: &Env, oracle: Address) {
 /// Emits a `contract_upgraded` event when the Market wasm hash is changed.
 ///
 /// Topics: `(Symbol("contract_upgraded"),)`
-/// Data:   `new_wasm_hash`
+/// Data:   `new_wasm_hash: BytesN<32>`
 pub fn emit_contract_upgraded(env: &Env, new_wasm_hash: soroban_sdk::BytesN<32>) {
     let topics = (Symbol::new(env, "contract_upgraded"),);
     env.events().publish(topics, new_wasm_hash);
@@ -353,7 +353,7 @@ pub fn emit_protocol_unpaused(env: &Env) {
 
 /// Emits an `auto_refund` event when no one bet on the winning side.
 ///
-/// Topics: `(Symbol("auto_refund"), market_id)`
+/// Topics: `(Symbol("auto_refund"), market_id: u64)`
 /// Data:   `outcome: Outcome`
 pub fn emit_auto_refund(env: &Env, market_id: u64, outcome: Outcome) {
     let topics = (Symbol::new(env, "auto_refund"), market_id);
@@ -362,8 +362,8 @@ pub fn emit_auto_refund(env: &Env, market_id: u64, outcome: Outcome) {
 
 /// Emits an `all_winnings_claimed` event when claim_all completes.
 ///
-/// Topics: `(Symbol("all_winnings_claimed"), market_id)`
-/// Data:   `(bettor, claimed_ids: Vec<Bytes>, total_payout: i128)`
+/// Topics: `(Symbol("all_winnings_claimed"), market_id: u64)`
+/// Data:   `(bettor: Address, claimed_ids: Vec<Bytes>, total: i128)`
 pub fn emit_all_winnings_claimed(
     env: &Env,
     market_id: u64,
@@ -377,7 +377,10 @@ pub fn emit_all_winnings_claimed(
 
 /// Emits a `dust_swept` event when sweep_dust moves rounding residue to treasury.
 ///
-/// Topics: `(Symbol("dust_swept"), market_id)`
+/// Note: the treasury contract publishes this event directly with the same
+/// topic order and payload shape.
+///
+/// Topics: `(Symbol("dust_swept"), market_id: u64)`
 /// Data:   `(dust_amount: i128, swept_at: u64)`
 pub fn emit_dust_swept(env: &Env, market_id: u64, dust_amount: i128, swept_at: u64) {
     let topics = (Symbol::new(env, "dust_swept"), market_id);
