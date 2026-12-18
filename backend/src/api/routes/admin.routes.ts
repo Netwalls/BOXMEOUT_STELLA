@@ -10,7 +10,10 @@ import {
   deleteOracleHandler,
 } from "../controllers/oracle.controller";
 import { getAuditLogsHandler } from "../controllers/audit.controller";
-import { getMaintenanceHandler, setMaintenanceHandler } from "../controllers/maintenance.controller";
+import {
+  getMaintenanceHandler,
+  setMaintenanceHandler,
+} from "../controllers/maintenance.controller";
 import { reconcileMarketHandler } from "../controllers/market-reconciliation.controller";
 import * as oracleService from "../../services/oracle.service";
 import { logger } from "../../logger";
@@ -23,6 +26,7 @@ import {
   createWebhookHandler,
   deleteWebhookHandler,
   listWebhookDeliveriesHandler,
+  listWebhookPauseStatusHandler,
   listWebhooksHandler,
   updateWebhookHandler,
 } from "../controllers/webhook.controller";
@@ -95,26 +99,42 @@ router.get("/markets/:id/oracle-reports", async (req, res) => {
 
 // Oracle address management (Issue #455)
 router.get("/oracles", getAllOraclesHandler);
-router.post("/oracles", oracleWriteLimiter, validate({ body: createOracleBody }), createOracleHandler);
+router.post(
+  "/oracles",
+  oracleWriteLimiter,
+  validate({ body: createOracleBody }),
+  createOracleHandler
+);
 router.patch(
   "/oracles/:id",
   oracleWriteLimiter,
   validate({ params: idParams, body: updateOracleBody }),
-  updateOracleHandler,
+  updateOracleHandler
 );
-router.delete("/oracles/:id", oracleWriteLimiter, validate({ params: idParams }), deleteOracleHandler);
+router.delete(
+  "/oracles/:id",
+  oracleWriteLimiter,
+  validate({ params: idParams }),
+  deleteOracleHandler
+);
 
 // Oracle result submission jobs (Issue #1257)
-router.get("/oracle-submissions/failed", validate({ query: pagedQuery }), getFailedSubmissionsHandler);
+router.get(
+  "/oracle-submissions/failed",
+  validate({ query: pagedQuery }),
+  getFailedSubmissionsHandler
+);
 router.post(
   "/oracle-submissions/:id/retry",
   oracleSubmissionLimiter,
   validate({ params: idParams }),
-  retryFailedSubmissionHandler,
+  retryFailedSubmissionHandler
 );
 
 // Outbound webhook endpoints (#1581). Secrets are shown once, on create.
 router.get("/webhooks", listWebhooksHandler);
+// #1748: bounded pause-state view. Registered before "/webhooks/:id" routes.
+router.get("/webhooks/pause-status", listWebhookPauseStatusHandler);
 router.post("/webhooks", oracleWriteLimiter, createWebhookHandler);
 router.patch("/webhooks/:id", oracleWriteLimiter, updateWebhookHandler);
 router.delete("/webhooks/:id", oracleWriteLimiter, deleteWebhookHandler);

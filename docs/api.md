@@ -476,9 +476,10 @@ Platform-wide totals: `totalVolume` (sum of market pools), `totalPaidOut` (sum o
 | POST | `/api/admin/markets/:id/resolve` | Force-resolve a market. Requires admin authentication. |
 | GET | `/api/admin/webhooks` | List outbound webhook endpoints (secrets are not returned). Requires admin authentication. |
 | POST | `/api/admin/webhooks` | Create an endpoint `{ url, eventTypes }`. The `secret` is returned once, in this response. Requires admin authentication. |
-| PATCH | `/api/admin/webhooks/:id` | Update `url`, `eventTypes` or `active`. Requires admin authentication. |
+| PATCH | `/api/admin/webhooks/:id` | Update `url`, `eventTypes`, `active` or `pauseReason` (with `active: false`). Requires admin authentication. |
 | DELETE | `/api/admin/webhooks/:id` | Delete an endpoint and its delivery log. Requires admin authentication. |
-| GET | `/api/admin/webhooks/:id/deliveries` | Delivery log for an endpoint, newest first (`?limit=`, max 200). Requires admin authentication. |
+| GET | `/api/admin/webhooks/pause-status` | Bounded view of pause state and reason per endpoint, paused first (`?limit=`, max 200). Requires admin authentication. |
+| GET | `/api/admin/webhooks/:id/deliveries` | Delivery history for an endpoint, newest first (`?limit=`, max 200). Returns 404 for an unknown endpoint. Requires admin authentication. |
 
 ### Outbound webhooks (#1581)
 
@@ -491,6 +492,59 @@ Event types: `market.created` and `market.resolved`. Each delivery is a `POST` w
 - `X-Boxmeout-Event-Type`: the event type.
 
 Endpoints must be `https` and resolve only to public addresses. Redirects are not followed. Failed deliveries are retried with exponential backoff (6 attempts in total) and then marked `Failed` in the delivery log.
+
+#### Dispatch concurrency (#1746)
+
+`WEBHOOK_DISPATCH_CONCURRENCY` (default `5`, range 1–100) caps the number of deliveries in flight at once across all endpoints. A slow receiver holds one slot until its request finishes or hits the 5-second timeout, so the cap limits how much of the worker a slow receiver can occupy. Retries keep their existing backoff schedule: a retry waits in the queue and does not hold a slot while it waits.
+
+#### Pausing an endpoint (#1748)
+
+Set `active: false` with an optional `pauseReason` (trimmed, at most 200 characters) to pause an endpoint. Re-enabling with `active: true` clears `pausedAt` and `pauseReason`.
+
+- **New events:** no delivery rows are created for a paused endpoint, so events emitted while it is paused are not sent to it later.
+- **Queued deliveries:** a delivery already queued when the endpoint is paused is not sent. When its job runs, it is marked `Failed` with `failureCategory: "endpoint_paused"` and `lastError: "endpoint is disabled"`. It is not retried, and no request is made. Re-enabling the endpoint does not resend those deliveries.
+
+`GET /api/admin/webhooks/pause-status?limit=50` returns one row per endpoint, paused endpoints first:
+
+```json
+{ "id": "…", "host": "receiver.example.com", "paused": true, "pausedAt": "…", "pauseReason": "receiver outage", "pendingDeliveries": 3 }
+```
+
+`pendingDeliveries` counts deliveries still `Pending`, meaning queued or waiting for a retry. The view never includes the signing secret or the full URL (only the host).
+
+#### Delivery history (#1745)
+
+`GET /api/admin/webhooks/:id/deliveries` returns only deliveries for that endpoint. Each row has `id`, `eventId`, `eventType`, `status`, `attempts`, `responseStatus`, `failureCategory`, `lastAttemptAt`, `createdAt` and `deliveredAt`. Payloads, response bodies, raw error text and signing secrets are not returned.
+
+`failureCategory` describes the most recent failed attempt, and is `null` after a successful delivery:
+
+| Value | Meaning |
+| ----- | ------- |
+| `url_rejected` | The endpoint URL failed the public-address check at send time. |
+| `endpoint_paused` | The endpoint was paused when the delivery ran. |
+| `timeout` | No response within 5 seconds. |
+| `network_error` | Connection or TLS failure. |
+| `http_error` | Non-2xx response; see `responseStatus`. |
+| `redirect_not_followed` | 3xx response. Redirects are never followed. |
+
+`lastAttemptAt` is the time of the most recent attempt. Earlier attempts are not kept as separate rows.
+
+#### Verifying a signature: byte-for-byte fixture (#1747)
+
+The values below are a fixed, non-secret test vector. The key is a documentation placeholder, not a credential, and must never be used for a real endpoint.
+
+| Field | Value |
+| ----- | ----- |
+| Test key (`secret`) | `boxmeout-docs-fixture-key-not-a-secret` |
+| Timestamp `t` | `1767225600` (`2026-01-01T00:00:00Z`) |
+| Body (128 bytes, UTF-8, no trailing newline) | `{"id":"market.created:fixture-1","type":"market.created","createdAt":"2026-01-01T00:00:00.000Z","data":{"marketId":"fixture-1"}}` |
+| `X-Boxmeout-Signature` | `t=1767225600,v1=29794680b5d9c4485f057e859127be74742952a21768162e02c716773f1d7ff6` |
+| `X-Boxmeout-Event-Id` | `market.created:fixture-1` |
+| `X-Boxmeout-Event-Type` | `market.created` |
+
+The signed string is the decimal timestamp, a `.` and the raw body bytes: `1767225600.{"id":"market.created:fixture-1",...}`. `v1` is the lowercase hex HMAC-SHA256 of that string using the endpoint secret.
+
+To verify byte-for-byte, read the raw request body before any JSON parsing or re-serialisation. Parsing and re-encoding can change whitespace, key order or escapes, which breaks the signature. Then compute the HMAC over `t`, `.` and those bytes, and compare it with `v1` using a constant-time comparison. Reject timestamps outside your tolerance window (the reference `verifyWebhookSignature` uses 300 seconds). Running this check against the fixture above should produce exactly the `v1` value shown.
 
 ## Docs
 
