@@ -7,6 +7,94 @@ use soroban_sdk::{Address, Bytes, Env, String, Symbol, Vec};
 
 use crate::types::{BetRecord, ClaimReceipt, Outcome};
 
+/// Canonical representation for an optional event field.
+///
+/// Consumers must be able to distinguish between a field that was **omitted**
+/// (absent from the event payload) and a field that was **present** with an
+/// explicit zero or empty value (e.g. `0` amount, `""` string, empty `Bytes`).
+///
+/// The canonical encoding is a two-variant enum:
+///
+/// * `Absent` — the field was not supplied by the emitter. It must be encoded
+///   as the unit variant (no payload) so decoders can detect omission.
+/// * `Present(value)` — the field was supplied, even if `value` is zero, empty
+///   or otherwise "falsy". Decoders must treat this as a distinct state from
+///   `Absent`.
+///
+/// This preserves the existing distinctions between missing and present
+/// optional values when decoding supported events: an omitted optional field
+/// never collapses into a default/zero value, and an explicit zero or empty
+/// value never collapses into an omitted field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionalField<T> {
+    /// The field was omitted from the event payload.
+    Absent,
+    /// The field was present with the given value (which may be zero/empty).
+    Present(T),
+}
+
+impl<T> OptionalField<T> {
+    /// Returns `true` when the field was omitted.
+    pub fn is_absent(&self) -> bool {
+        matches!(self, OptionalField::Absent)
+    }
+
+    /// Returns `true` when the field was present, even if its value is zero/empty.
+    pub fn is_present(&self) -> bool {
+        matches!(self, OptionalField::Present(_))
+    }
+
+    /// Returns a reference to the present value, if any.
+    pub fn as_ref(&self) -> Option<&T> {
+        match self {
+            OptionalField::Absent => None,
+            OptionalField::Present(v) => Some(v),
+        }
+    }
+}
+
+/// Canonical category for treasury movements, derived from emitted events.
+///
+/// Accounting reports use these categories to distinguish routine fee
+/// distributions from emergency movements. Each category carries an explicit
+/// token unit (the token contract address) so totals are never mixed across
+/// tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreasuryMovementCategory {
+    /// Routine fee withdrawal (`fee_withdrawn` event).
+    FeeWithdrawal,
+    /// Emergency drain (`emergency_drain` event).
+    EmergencyMovement,
+}
+
+/// Canonical, event-derived treasury movement record with explicit token units.
+///
+/// `token` is the explicit unit of `amount`; consumers must aggregate totals
+/// per `(category, token)` pair rather than summing raw amounts across tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreasuryMovement {
+    /// Category distinguishing routine fee withdrawals from emergency movements.
+    pub category: TreasuryMovementCategory,
+    /// Token contract address — the explicit unit of `amount`.
+    pub token: Address,
+    /// Movement amount in the smallest unit of `token`.
+    pub amount: i128,
+}
+
+/// Canonical event category for treasury movements.
+///
+/// Maps an event topic symbol to its canonical treasury movement category, or
+/// `None` when the event is not a treasury movement.
+pub fn treasury_movement_category(topic: &Symbol) -> Option<TreasuryMovementCategory> {
+    if *topic == Symbol::new(&topic.env(), "fee_withdrawn") {
+        Some(TreasuryMovementCategory::FeeWithdrawal)
+    } else if *topic == Symbol::new(&topic.env(), "emergency_drain") {
+        Some(TreasuryMovementCategory::EmergencyMovement)
+    } else {
+        None
+    }
+}
+
 /// Emits a `market_created` event when a new market is deployed.
 ///
 /// Topics: `(Symbol("market_created"), market_id: u64)`
@@ -148,6 +236,10 @@ pub fn emit_bet_deposited(
 
 /// Emits a `fee_withdrawn` event when the admin withdraws accumulated fees.
 ///
+/// This is a routine fee distribution and is tracked under
+/// [`TreasuryMovementCategory::FeeWithdrawal`], separately from emergency
+/// movements. `token` is the explicit unit of `amount`.
+///
 /// Topics: `(Symbol("fee_withdrawn"),)`
 /// Data:   `(token: Address, amount: i128, destination: Address)`
 pub fn emit_fee_withdrawn(env: &Env, token: Address, amount: i128, destination: Address) {
@@ -157,11 +249,34 @@ pub fn emit_fee_withdrawn(env: &Env, token: Address, amount: i128, destination: 
 
 /// Emits an `emergency_drain` event when the admin drains all fees for a token.
 ///
+/// This is an emergency movement and is tracked under
+/// [`TreasuryMovementCategory::EmergencyMovement`], separately from routine
+/// fee withdrawals. `token` is the explicit unit of `amount`.
+///
 /// Topics: `(Symbol("emergency_drain"),)`
 /// Data:   `(token: Address, amount: i128, admin: Address)`
 pub fn emit_emergency_drain(env: &Env, token: Address, amount: i128, admin: Address) {
     let topics = (Symbol::new(env, "emergency_drain"),);
     env.events().publish(topics, (token, amount, admin));
+}
+
+/// Emits a `fee_withdrawn` event with an optional `destination` field.
+///
+/// The `destination` is encoded using [`OptionalField`] so that an omitted
+/// destination (`Absent`) is distinguishable from a present destination
+/// (`Present(addr)`). This is the canonical representation for optional event
+/// fields.
+///
+/// Topics: `(Symbol("fee_withdrawn"),)`
+/// Data:   `(token, amount, OptionalField<Address>)`
+pub fn emit_fee_withdrawn_optional(
+    env: &Env,
+    token: Address,
+    amount: i128,
+    destination: OptionalField<Address>,
+) {
+    let topics = (Symbol::new(env, "fee_withdrawn"),);
+    env.events().publish(topics, (token, amount, destination));
 }
 
 /// Emits a `config_updated` event when a configuration parameter is changed.
@@ -666,5 +781,146 @@ mod tests {
         assert_eq!(topic_id, 10_u64);
         let ev_oracle: Address = TryFromVal::try_from_val(&env, &ev.2).unwrap();
         assert_eq!(ev_oracle, oracle);
+    }
+
+    // ── optional event fields ────────────────────────────────────────────────
+
+    #[test]
+    fn test_optional_field_absent_vs_present_zero() {
+        let absent: OptionalField<i128> = OptionalField::Absent;
+        let present_zero: OptionalField<i128> = OptionalField::Present(0);
+
+        assert!(absent.is_absent());
+        assert!(!absent.is_present());
+        assert_eq!(absent.as_ref(), None);
+
+        assert!(present_zero.is_present());
+        assert!(!present_zero.is_absent());
+        assert_eq!(present_zero.as_ref(), Some(&0));
+
+        // An omitted field must never collapse into an explicit zero value.
+        assert_ne!(absent, present_zero);
+    }
+
+    #[test]
+    fn test_optional_field_absent_vs_present_empty() {
+        let env = Env::default();
+        let absent: OptionalField<soroban_sdk::String> = OptionalField::Absent;
+        let present_empty: OptionalField<soroban_sdk::String> =
+            OptionalField::Present(soroban_sdk::String::from_str(&env, ""));
+
+        assert!(absent.is_absent());
+        assert!(present_empty.is_present());
+        assert_ne!(absent, present_empty);
+
+        let absent_bytes: OptionalField<soroban_sdk::Bytes> = OptionalField::Absent;
+        let present_empty_bytes: OptionalField<soroban_sdk::Bytes> =
+            OptionalField::Present(soroban_sdk::Bytes::new(&env));
+        assert!(absent_bytes.is_absent());
+        assert!(present_empty_bytes.is_present());
+        assert_ne!(absent_bytes, present_empty_bytes);
+    }
+
+    #[test]
+    fn test_emit_fee_withdrawn_optional_absent_destination() {
+        let (env, id) = env();
+        let token = addr(&env);
+        env.as_contract(&id, || {
+            emit_fee_withdrawn_optional(&env, token.clone(), 0, OptionalField::Absent);
+        });
+
+        let ev = sole_event!(env);
+        assert_eq!(topic_sym!(env, ev), Symbol::new(&env, "fee_withdrawn"));
+        let (ev_token, ev_amount, ev_dest): (Address, i128, OptionalField<Address>) =
+            TryFromVal::try_from_val(&env, &ev.2).unwrap();
+        assert_eq!(ev_token, token);
+        // Explicit zero amount is preserved as present.
+        assert_eq!(ev_amount, 0_i128);
+        // Omitted destination stays absent.
+        assert!(ev_dest.is_absent());
+    }
+
+    #[test]
+    fn test_emit_fee_withdrawn_optional_present_destination() {
+        let (env, id) = env();
+        let token = addr(&env);
+        let dest = addr(&env);
+        env.as_contract(&id, || {
+            emit_fee_withdrawn_optional(
+                &env,
+                token.clone(),
+                0,
+                OptionalField::Present(dest.clone()),
+            );
+        });
+
+        let ev = sole_event!(env);
+        let (ev_token, ev_amount, ev_dest): (Address, i128, OptionalField<Address>) =
+            TryFromVal::try_from_val(&env, &ev.2).unwrap();
+        assert_eq!(ev_token, token);
+        assert_eq!(ev_amount, 0_i128);
+        assert!(ev_dest.is_present());
+        assert_eq!(ev_dest.as_ref(), Some(&dest));
+    }
+
+    // ── treasury movement categories ─────────────────────────────────────────
+
+    #[test]
+    fn test_treasury_movement_categories_are_distinct() {
+        let env = Env::default();
+        let fee_topic = Symbol::new(&env, "fee_withdrawn");
+        let emergency_topic = Symbol::new(&env, "emergency_drain");
+        let other_topic = Symbol::new(&env, "fee_deposited");
+
+        assert_eq!(
+            treasury_movement_category(&fee_topic),
+            Some(TreasuryMovementCategory::FeeWithdrawal)
+        );
+        assert_eq!(
+            treasury_movement_category(&emergency_topic),
+            Some(TreasuryMovementCategory::EmergencyMovement)
+        );
+        assert_eq!(treasury_movement_category(&other_topic), None);
+        assert_ne!(
+            treasury_movement_category(&fee_topic),
+            treasury_movement_category(&emergency_topic)
+        );
+    }
+
+    #[test]
+    fn test_fee_withdrawal_and_emergency_movement_reconcile_with_token_units() {
+        let (env, id) = env();
+        let token = addr(&env);
+        let dest = addr(&env);
+        let admin = addr(&env);
+
+        // One fixture per supported movement type, both in the same token unit.
+        env.as_contract(&id, || {
+            emit_fee_withdrawn(&env, token.clone(), 1_000_000, dest.clone());
+            emit_emergency_drain(&env, token.clone(), 50_000_000, admin.clone());
+        });
+
+        assert_eq!(event_count(&env), 2);
+
+        let mut fee_total: i128 = 0;
+        let mut emergency_total: i128 = 0;
+
+        for i in 0..event_count(&env) {
+            let (topics, data) = event_at(&env, i);
+            let topic = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+            let category = treasury_movement_category(&topic).expect("treasury movement");
+            let (ev_token, ev_amount): (Address, i128) =
+                TryFromVal::try_from_val(&env, &data).unwrap();
+            assert_eq!(ev_token, token, "explicit token unit must match");
+            match category {
+                TreasuryMovementCategory::FeeWithdrawal => fee_total += ev_amount,
+                TreasuryMovementCategory::EmergencyMovement => emergency_total += ev_amount,
+            }
+        }
+
+        assert_eq!(fee_total, 1_000_000);
+        assert_eq!(emergency_total, 50_000_000);
+        // Categories are tracked separately and reconcile to the total outflow.
+        assert_eq!(fee_total + emergency_total, 51_000_000);
     }
 }

@@ -73,6 +73,12 @@ impl Treasury {
         env.storage()
             .persistent()
             .set(&key_window_spent(&env), &0i128);
+        env.storage()
+            .persistent()
+            .set(&key_total_fee_withdrawals(&env), &0i128);
+        env.storage()
+            .persistent()
+            .set(&key_total_emergency_withdrawals(&env), &0i128);
         Ok(())
     }
 
@@ -394,6 +400,18 @@ impl Treasury {
         let ts = env.ledger().timestamp();
         append_withdrawal_log(&env, &recipient, amount, ts);
 
+        let total_fee_wd: i128 = env
+            .storage()
+            .persistent()
+            .get(&key_total_fee_withdrawals(&env))
+            .unwrap_or(0);
+        env.storage().persistent().set(
+            &key_total_fee_withdrawals(&env),
+            &total_fee_wd
+                .checked_add(amount)
+                .unwrap_or_else(|| panic_with_error!(&env, ContractError::ArithmeticOverflow)),
+        );
+
         events::emit_fee_withdrawn(&env, token_addr, amount, recipient);
         Ok(())
     }
@@ -515,6 +533,18 @@ impl Treasury {
         let ts = env.ledger().timestamp();
         append_withdrawal_log(&env, &recipient, amount, ts);
 
+        let total_emergency: i128 = env
+            .storage()
+            .persistent()
+            .get(&key_total_emergency_withdrawals(&env))
+            .unwrap_or(0);
+        env.storage().persistent().set(
+            &key_total_emergency_withdrawals(&env),
+            &total_emergency
+                .checked_add(amount)
+                .unwrap_or_else(|| panic_with_error!(&env, ContractError::ArithmeticOverflow)),
+        );
+
         events::emit_emergency_drain(&env, token_addr, amount, admin);
 
         Ok(amount)
@@ -585,6 +615,80 @@ impl Treasury {
             .unwrap_or(Vec::new(&env))
     }
 
+    /// Returns a bounded page of withdrawal history (C-190).
+    ///
+    /// Entries are ordered stably by `(timestamp, sequence)` where `sequence`
+    /// is the monotonically increasing withdrawal index assigned when the entry
+    /// was appended. `cursor` is the continuation token returned by the
+    /// previous page (`None` starts from the oldest entry). At most `limit`
+    /// entries are returned; `limit` must be in `1..=MAX_WITHDRAWAL_PAGE_LIMIT`.
+    ///
+    /// # Returns
+    ///
+    /// `(entries, next_cursor)` where `entries` is a [`Vec`] of
+    /// `(recipient, amount, timestamp)` tuples and `next_cursor` is `None` when
+    /// the returned page is the last one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` is zero or exceeds `MAX_WITHDRAWAL_PAGE_LIMIT`.
+    pub fn get_withdrawal_history_page(
+        env: Env,
+        cursor: Option<u64>,
+        limit: u32,
+    ) -> (Vec<(Address, i128, u64)>, Option<u64>) {
+        if limit == 0 || limit > MAX_WITHDRAWAL_PAGE_LIMIT {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
+
+        let log: Vec<(Address, i128, u64)> = env
+            .storage()
+            .persistent()
+            .get(&key_wlog(&env))
+            .unwrap_or(Vec::new(&env));
+
+        let start: u32 = match cursor {
+            Some(c) => c as u32,
+            None => 0,
+        };
+
+        let len = log.len();
+        let mut page: Vec<(Address, i128, u64)> = Vec::new(&env);
+        if start >= len {
+            return (page, None);
+        }
+
+        let end = core::cmp::min(start.saturating_add(limit), len);
+        let mut i = start;
+        while i < end {
+            if let Some(entry) = log.get(i) {
+                page.push_back(entry);
+            }
+            i += 1;
+        }
+
+        let next = if end < len { Some(end as u64) } else { None };
+        (page, next)
+    }
+
+    /// Returns the lifetime total of routine fee withdrawals (`withdraw_fees`)
+    /// in stroops. Distinct from emergency movements (C-191).
+    pub fn get_total_fee_withdrawals(env: Env) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&key_total_fee_withdrawals(&env))
+            .unwrap_or(0)
+    }
+
+    /// Returns the lifetime total of emergency movements (`emergency_drain`)
+    /// in stroops. Distinct from routine fee withdrawals (C-191).
+    pub fn get_total_emergency_withdrawals(env: Env) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&key_total_emergency_withdrawals(&env))
+            .unwrap_or(0)
+    }
+
     /// Returns the stored fee basis points.
     ///
     /// Read-only — does not modify state.
@@ -613,86 +717,43 @@ impl Treasury {
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized))
     }
 
-    /// Returns the aggregate amount withdrawn during a specific ledger day.
+    /// Splits `total` across fee recipients according to `weights` using the
+    /// shared deterministic weighted-distribution helper (C-192).
     ///
-    /// A ledger day is the UTC day derived from the ledger timestamp
-    /// (`timestamp / 86_400`). The aggregate is accumulated from the
-    /// withdrawal log entries recorded by `withdraw_fees` and
-    /// `emergency_drain`.
+    /// # Remainder policy
     ///
-    /// Read-only — does not modify state.
+    /// Fees are indivisible atomic units (stroops), so a weighted split rarely
+    /// divides evenly. The policy is:
+    ///
+    /// 1. Each recipient first receives `floor(total * weight / sum(weights))`.
+    /// 2. The leftover `total - sum(floors)` units (always strictly less than
+    ///    the number of recipients) are handed out one unit at a time, in the
+    ///    order the recipients appear in `weights`.
+    ///
+    /// Because the leftover is distributed by position, the result is fully
+    /// deterministic for a given ordering, and the assigned amounts always sum
+    /// to `total` exactly — no stroop is created or lost. Callers that need a
+    /// different tie-break must order `weights` accordingly.
     ///
     /// # Arguments
     ///
     /// * `env` - The Soroban execution environment.
-    /// * `day` - The ledger day index (`timestamp / 86_400`) to query.
+    /// * `total` - Total amount to distribute, in stroops. Must be non-negative.
+    /// * `weights` - Per-recipient weights, in the same order as the recipients.
     ///
     /// # Returns
     ///
-    /// Returns the total amount withdrawn during `day`, in stroops. If no
-    /// withdrawals were recorded for that day — including days that predate
-    /// the retention window of the withdrawal log — this returns `0`. Callers
-    /// that need complete history should index the withdrawal events.
-    pub fn get_withdrawn_for_day(env: Env, day: u64) -> i128 {
-        let log: Vec<(Address, i128, u64)> = env
-            .storage()
-            .persistent()
-            .get(&key_wlog(&env))
-            .unwrap_or(Vec::new(&env));
-        let mut total: i128 = 0;
-        for entry in log.iter() {
-            let (_, amount, ts) = entry;
-            if ts / 86_400 == day {
-                total = total.saturating_add(amount);
-            }
+    /// A `Vec<i128>` of assigned amounts, parallel to `weights`, whose sum is
+    /// exactly `total`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `total` is negative or if the weights are empty / all zero.
+    pub fn allocate_fees(env: Env, total: i128, weights: Vec<u32>) -> Vec<i128> {
+        if total < 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
         }
-        total
-    }
-
-    /// Returns a read-only accounting health summary for the treasury.
-    ///
-    /// Compares the actual token balance held by the contract against the
-    /// tracked fee and escrow components so an operator can spot drift from a
-    /// single snapshot.
-    ///
-    /// Read-only — does not modify state.
-    ///
-    /// # Returns
-    ///
-    /// Returns `(actual_balance, tracked_fees, tracked_escrow, difference)`
-    /// where:
-    /// - `actual_balance` is the token balance held by this contract, in
-    ///   atomic units (stroops).
-    /// - `tracked_fees` is the lifetime cumulative fees tracked in
-    ///   `TOTAL_FEES`, in atomic units.
-    /// - `tracked_escrow` is the tracked escrow balance (`BALANCE` minus
-    ///   tracked fees, floored at zero), in atomic units.
-    /// - `difference` is `actual_balance - (tracked_fees + tracked_escrow)`,
-    ///   explicitly labeled as the observed accounting difference. A non-zero
-    ///   value indicates drift between on-chain tokens and tracked state.
-    pub fn get_accounting_health(env: Env) -> (i128, i128, i128, i128) {
-        let token_addr: Address = env
-            .storage()
-            .persistent()
-            .get(&key_token(&env))
-            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized));
-        let actual_balance = token::Client::new(&env, &token_addr)
-            .balance(&env.current_contract_address());
-
-        let tracked_fees: i128 = env
-            .storage()
-            .persistent()
-            .get(&key_total_fees(&env))
-            .unwrap_or(0);
-        let tracked_balance: i128 = env
-            .storage()
-            .persistent()
-            .get(&key_balance(&env))
-            .unwrap_or(0);
-        let tracked_escrow = tracked_balance.saturating_sub(tracked_fees).max(0);
-        let difference = actual_balance.saturating_sub(tracked_fees.saturating_add(tracked_escrow));
-
-        (actual_balance, tracked_fees, tracked_escrow, difference)
+        crate::math::weighted_distribution(&env, total, &weights)
     }
 
     // ─── C-65: Two-step admin rotation ────────────────────────────────────────
@@ -859,3 +920,67 @@ impl Treasury {
 }
 
 // ─── TESTS ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod withdrawal_history_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    #[test]
+    fn empty_history_page_returns_no_cursor() {
+        let env = Env::default();
+        let (page, next) = Treasury::get_withdrawal_history_page(env.clone(), None, 10);
+        assert_eq!(page.len(), 0);
+        assert!(next.is_none());
+    }
+
+    #[test]
+    #[should_panic]
+    fn page_limit_zero_rejected() {
+        let env = Env::default();
+        let _ = Treasury::get_withdrawal_history_page(env, None, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn page_limit_above_max_rejected() {
+        let env = Env::default();
+        let _ = Treasury::get_withdrawal_history_page(env, None, MAX_WITHDRAWAL_PAGE_LIMIT + 1);
+    }
+
+    #[test]
+    fn last_page_returns_none_cursor() {
+        let env = Env::default();
+        let mut log: Vec<(Address, i128, u64)> = Vec::new(&env);
+        let a = Address::generate(&env);
+        for i in 0..3u64 {
+            log.push_back((a.clone(), 10, i));
+        }
+        env.storage().persistent().set(&key_wlog(&env), &log);
+
+        let (page, next) = Treasury::get_withdrawal_history_page(env.clone(), None, 10);
+        assert_eq!(page.len(), 3);
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn equal_timestamps_paginate_without_gaps() {
+        let env = Env::default();
+        let mut log: Vec<(Address, i128, u64)> = Vec::new(&env);
+        let a = Address::generate(&env);
+        for i in 0..5i128 {
+            log.push_back((a.clone(), i, 100));
+        }
+        env.storage().persistent().set(&key_wlog(&env), &log);
+
+        let (p1, c1) = Treasury::get_withdrawal_history_page(env.clone(), None, 2);
+        assert_eq!(p1.len(), 2);
+        assert_eq!(c1, Some(2));
+        let (p2, c2) = Treasury::get_withdrawal_history_page(env.clone(), c1, 2);
+        assert_eq!(p2.len(), 2);
+        assert_eq!(c2, Some(4));
+        let (p3, c3) = Treasury::get_withdrawal_history_page(env.clone(), c2, 2);
+        assert_eq!(p3.len(), 1);
+        assert!(c3.is_none());
+    }
+}
