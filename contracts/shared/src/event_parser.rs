@@ -134,6 +134,139 @@ pub struct ResolutionFinalizedEvent {
     pub finalized_at: u64,
 }
 
+// ─── Version tagging ──────────────────────────────────────────────────────────
+
+/// Payload schema version of an emitted event.
+///
+/// `V1` is the historical shape and `V2` is the current shape. Decoded events
+/// carry the version they were parsed from so callers can distinguish payload
+/// generations while still reading normalized shared fields.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EventVersion {
+    /// Historical payload shape.
+    V1,
+    /// Current payload shape.
+    V2,
+}
+
+impl EventVersion {
+    /// Returns the numeric version tag (1 or 2).
+    pub fn as_u32(self) -> u32 {
+        match self {
+            EventVersion::V1 => 1,
+            EventVersion::V2 => 2,
+        }
+    }
+
+    /// Parses a numeric version tag.
+    pub fn from_u32(v: u32) -> Result<Self, ParseError> {
+        match v {
+            1 => Ok(EventVersion::V1),
+            2 => Ok(EventVersion::V2),
+            _ => Err(ParseError::InvalidType),
+        }
+    }
+}
+
+/// Versioned view of a decoded `market_created` event.
+#[derive(Clone, Debug)]
+pub struct VersionedMarketCreatedEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: MarketCreatedEvent,
+}
+
+/// Versioned view of a decoded `market_locked` event.
+#[derive(Clone, Debug)]
+pub struct VersionedMarketLockedEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: MarketLockedEvent,
+}
+
+/// Versioned view of a decoded `market_resolved` event.
+#[derive(Clone, Debug)]
+pub struct VersionedMarketResolvedEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: MarketResolvedEvent,
+}
+
+/// Versioned view of a decoded `bet_placed` event.
+#[derive(Clone, Debug)]
+pub struct VersionedBetPlacedEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: BetPlacedEvent,
+}
+
+/// Versioned view of a decoded `winnings_claimed` event.
+#[derive(Clone, Debug)]
+pub struct VersionedWinningsClaimedEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: WinningsClaimedEvent,
+}
+
+/// Versioned view of a decoded `refund_claimed` event.
+#[derive(Clone, Debug)]
+pub struct VersionedRefundClaimedEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: RefundClaimedEvent,
+}
+
+/// Versioned view of a decoded `market_cancelled` event.
+#[derive(Clone, Debug)]
+pub struct VersionedMarketCancelledEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: MarketCancelledEvent,
+}
+
+/// Versioned view of a decoded `market_disputed` event.
+#[derive(Clone, Debug)]
+pub struct VersionedMarketDisputedEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: MarketDisputedEvent,
+}
+
+/// Versioned view of a decoded `dispute_resolved` event.
+#[derive(Clone, Debug)]
+pub struct VersionedDisputeResolvedEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: DisputeResolvedEvent,
+}
+
+/// Versioned view of a decoded `resolution_disputed` event.
+#[derive(Clone, Debug)]
+pub struct VersionedResolutionDisputedEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: ResolutionDisputedEvent,
+}
+
+/// Versioned view of a decoded `resolution_finalized` event.
+#[derive(Clone, Debug)]
+pub struct VersionedResolutionFinalizedEvent {
+    /// Schema version the payload was decoded from.
+    pub version: EventVersion,
+    /// Normalized shared payload.
+    pub event: ResolutionFinalizedEvent,
+}
+
 // ─── Error type ───────────────────────────────────────────────────────────────
 
 /// Reasons an event payload could not be decoded.
@@ -511,6 +644,363 @@ pub fn parse_resolution_finalized_event(
     Ok(ResolutionFinalizedEvent {
         market_id,
         finalized_at,
+    })
+}
+
+// ─── Versioned parsers ────────────────────────────────────────────────────────
+
+/// Reads the optional version tag from topic index 2, defaulting to `V1`
+/// when the topic is absent (historical payloads carried no version tag).
+fn get_version_topic(env: &Env, topics: &Vec<Val>) -> Result<EventVersion, ParseError> {
+    if topics.len() <= 2 {
+        return Ok(EventVersion::V1);
+    }
+    let raw: u32 = get_topic(env, topics, 2)?;
+    EventVersion::from_u32(raw)
+}
+
+/// Parses a `market_created` event of either payload version.
+///
+/// V1 data: `(contract_address: Address, match_id: String)`
+/// V2 data: `(contract_address: Address, match_id: String, version: u32)`
+pub fn parse_versioned_market_created_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedMarketCreatedEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let expected = match version {
+        EventVersion::V1 => 2,
+        EventVersion::V2 => 3,
+    };
+    let elems = decode_tuple_elems(env, data, expected)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let contract_address: Address = tuple_elem(env, &elems, 0)?;
+    let match_id: String = tuple_elem(env, &elems, 1)?;
+    if version == EventVersion::V2 {
+        let tag: u32 = tuple_elem(env, &elems, 2)?;
+        if EventVersion::from_u32(tag)? != version {
+            return Err(ParseError::InvalidType);
+        }
+    }
+    Ok(VersionedMarketCreatedEvent {
+        version,
+        event: MarketCreatedEvent {
+            market_id,
+            contract_address,
+            match_id,
+        },
+    })
+}
+
+/// Parses a `market_locked` event of either payload version.
+///
+/// V1 data: `locked_at: u64`
+/// V2 data: `(locked_at: u64, version: u32)`
+pub fn parse_versioned_market_locked_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedMarketLockedEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let locked_at: u64 = match version {
+        EventVersion::V1 => decode_data(env, data)?,
+        EventVersion::V2 => {
+            let elems = decode_tuple_elems(env, data, 2)?;
+            let tag: u32 = tuple_elem(env, &elems, 1)?;
+            if EventVersion::from_u32(tag)? != version {
+                return Err(ParseError::InvalidType);
+            }
+            tuple_elem(env, &elems, 0)?
+        }
+    };
+    Ok(VersionedMarketLockedEvent {
+        version,
+        event: MarketLockedEvent {
+            market_id,
+            locked_at,
+        },
+    })
+}
+
+/// Parses a `market_resolved` event of either payload version.
+///
+/// V1 data: `(outcome: Outcome, resolved_at: u64)`
+/// V2 data: `(outcome: Outcome, resolved_at: u64, version: u32)`
+pub fn parse_versioned_market_resolved_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedMarketResolvedEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let expected = match version {
+        EventVersion::V1 => 2,
+        EventVersion::V2 => 3,
+    };
+    let elems = decode_tuple_elems(env, data, expected)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let outcome: Outcome = tuple_elem(env, &elems, 0)?;
+    let resolved_at: u64 = tuple_elem(env, &elems, 1)?;
+    if version == EventVersion::V2 {
+        let tag: u32 = tuple_elem(env, &elems, 2)?;
+        if EventVersion::from_u32(tag)? != version {
+            return Err(ParseError::InvalidType);
+        }
+    }
+    Ok(VersionedMarketResolvedEvent {
+        version,
+        event: MarketResolvedEvent {
+            market_id,
+            outcome,
+            resolved_at,
+        },
+    })
+}
+
+/// Parses a `bet_placed` event of either payload version.
+///
+/// V1 data: `BetRecord`
+/// V2 data: `(bet: BetRecord, version: u32)`
+pub fn parse_versioned_bet_placed_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedBetPlacedEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let bet = match version {
+        EventVersion::V1 => decode_bet_record(env, data)?,
+        EventVersion::V2 => {
+            let elems = decode_tuple_elems(env, data, 2)?;
+            let tag: u32 = tuple_elem(env, &elems, 1)?;
+            if EventVersion::from_u32(tag)? != version {
+                return Err(ParseError::InvalidType);
+            }
+            let bet_val = elems.get(0).ok_or(ParseError::InvalidLength)?;
+            decode_bet_record(env, &bet_val)?
+        }
+    };
+    Ok(VersionedBetPlacedEvent {
+        version,
+        event: BetPlacedEvent { market_id, bet },
+    })
+}
+
+/// Parses a `winnings_claimed` event of either payload version.
+///
+/// V1 data: `ClaimReceipt`
+/// V2 data: `(receipt: ClaimReceipt, version: u32)`
+pub fn parse_versioned_winnings_claimed_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedWinningsClaimedEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let receipt = match version {
+        EventVersion::V1 => decode_claim_receipt(env, data)?,
+        EventVersion::V2 => {
+            let elems = decode_tuple_elems(env, data, 2)?;
+            let tag: u32 = tuple_elem(env, &elems, 1)?;
+            if EventVersion::from_u32(tag)? != version {
+                return Err(ParseError::InvalidType);
+            }
+            let receipt_val = elems.get(0).ok_or(ParseError::InvalidLength)?;
+            decode_claim_receipt(env, &receipt_val)?
+        }
+    };
+    Ok(VersionedWinningsClaimedEvent {
+        version,
+        event: WinningsClaimedEvent { market_id, receipt },
+    })
+}
+
+/// Parses a `refund_claimed` event of either payload version.
+///
+/// V1 data: `(bettor: Address, bet_id: Bytes, amount: i128)`
+/// V2 data: `(bettor: Address, bet_id: Bytes, amount: i128, version: u32)`
+pub fn parse_versioned_refund_claimed_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedRefundClaimedEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let expected = match version {
+        EventVersion::V1 => 3,
+        EventVersion::V2 => 4,
+    };
+    let elems = decode_tuple_elems(env, data, expected)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let bettor: Address = tuple_elem(env, &elems, 0)?;
+    let bet_id: Bytes = tuple_elem(env, &elems, 1)?;
+    let amount: i128 = tuple_elem(env, &elems, 2)?;
+    if version == EventVersion::V2 {
+        let tag: u32 = tuple_elem(env, &elems, 3)?;
+        if EventVersion::from_u32(tag)? != version {
+            return Err(ParseError::InvalidType);
+        }
+    }
+    Ok(VersionedRefundClaimedEvent {
+        version,
+        event: RefundClaimedEvent {
+            market_id,
+            bettor,
+            bet_id,
+            amount,
+        },
+    })
+}
+
+/// Parses a `market_cancelled` event of either payload version.
+///
+/// V1 data: `String` (reason)
+/// V2 data: `(reason: String, version: u32)`
+pub fn parse_versioned_market_cancelled_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedMarketCancelledEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let reason: String = match version {
+        EventVersion::V1 => decode_data(env, data)?,
+        EventVersion::V2 => {
+            let elems = decode_tuple_elems(env, data, 2)?;
+            let tag: u32 = tuple_elem(env, &elems, 1)?;
+            if EventVersion::from_u32(tag)? != version {
+                return Err(ParseError::InvalidType);
+            }
+            tuple_elem(env, &elems, 0)?
+        }
+    };
+    Ok(VersionedMarketCancelledEvent {
+        version,
+        event: MarketCancelledEvent { market_id, reason },
+    })
+}
+
+/// Parses a `market_disputed` event of either payload version.
+///
+/// V1 data: `String` (reason)
+/// V2 data: `(reason: String, version: u32)`
+pub fn parse_versioned_market_disputed_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedMarketDisputedEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let reason: String = match version {
+        EventVersion::V1 => decode_data(env, data)?,
+        EventVersion::V2 => {
+            let elems = decode_tuple_elems(env, data, 2)?;
+            let tag: u32 = tuple_elem(env, &elems, 1)?;
+            if EventVersion::from_u32(tag)? != version {
+                return Err(ParseError::InvalidType);
+            }
+            tuple_elem(env, &elems, 0)?
+        }
+    };
+    Ok(VersionedMarketDisputedEvent {
+        version,
+        event: MarketDisputedEvent { market_id, reason },
+    })
+}
+
+/// Parses a `dispute_resolved` event of either payload version.
+///
+/// V1 data: `Outcome`
+/// V2 data: `(final_outcome: Outcome, version: u32)`
+pub fn parse_versioned_dispute_resolved_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedDisputeResolvedEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let final_outcome: Outcome = match version {
+        EventVersion::V1 => decode_data(env, data)?,
+        EventVersion::V2 => {
+            let elems = decode_tuple_elems(env, data, 2)?;
+            let tag: u32 = tuple_elem(env, &elems, 1)?;
+            if EventVersion::from_u32(tag)? != version {
+                return Err(ParseError::InvalidType);
+            }
+            tuple_elem(env, &elems, 0)?
+        }
+    };
+    Ok(VersionedDisputeResolvedEvent {
+        version,
+        event: DisputeResolvedEvent {
+            market_id,
+            final_outcome,
+        },
+    })
+}
+
+/// Parses a `resolution_disputed` event of either payload version.
+///
+/// V1 data: `(disputer: Address, reason: Bytes)`
+/// V2 data: `(disputer: Address, reason: Bytes, version: u32)`
+pub fn parse_versioned_resolution_disputed_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedResolutionDisputedEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let expected = match version {
+        EventVersion::V1 => 2,
+        EventVersion::V2 => 3,
+    };
+    let elems = decode_tuple_elems(env, data, expected)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let disputer: Address = tuple_elem(env, &elems, 0)?;
+    let reason: Bytes = tuple_elem(env, &elems, 1)?;
+    if version == EventVersion::V2 {
+        let tag: u32 = tuple_elem(env, &elems, 2)?;
+        if EventVersion::from_u32(tag)? != version {
+            return Err(ParseError::InvalidType);
+        }
+    }
+    Ok(VersionedResolutionDisputedEvent {
+        version,
+        event: ResolutionDisputedEvent {
+            market_id,
+            disputer,
+            reason,
+        },
+    })
+}
+
+/// Parses a `resolution_finalized` event of either payload version.
+///
+/// V1 data: `finalized_at: u64`
+/// V2 data: `(finalized_at: u64, version: u32)`
+pub fn parse_versioned_resolution_finalized_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<VersionedResolutionFinalizedEvent, ParseError> {
+    let version = get_version_topic(env, topics)?;
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let finalized_at: u64 = match version {
+        EventVersion::V1 => decode_data(env, data)?,
+        EventVersion::V2 => {
+            let elems = decode_tuple_elems(env, data, 2)?;
+            let tag: u32 = tuple_elem(env, &elems, 1)?;
+            if EventVersion::from_u32(tag)? != version {
+                return Err(ParseError::InvalidType);
+            }
+            tuple_elem(env, &elems, 0)?
+        }
+    };
+    Ok(VersionedResolutionFinalizedEvent {
+        version,
+        event: ResolutionFinalizedEvent {
+            market_id,
+            finalized_at,
+        },
     })
 }
 

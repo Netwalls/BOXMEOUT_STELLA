@@ -111,6 +111,59 @@ pub struct OracleQuorum {
     pub threshold: u32,
 }
 
+/// Explicit representation of a lifecycle timestamp that may be unavailable.
+///
+/// `Option<u64>` is not directly supported by `#[contracttype]`, so missing
+/// values are encoded as `TimelineTimestamp::Missing`. A missing value means
+/// the transition has not occurred yet (e.g. an active market has no
+/// `finalized_at`) or the timestamp is unavailable for older markets created
+/// before the transition was recorded.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TimelineTimestamp {
+    Missing,
+    Known(u64),
+}
+
+impl TimelineTimestamp {
+    /// Returns the underlying timestamp, or `None` when missing.
+    pub fn value(&self) -> Option<u64> {
+        match self {
+            TimelineTimestamp::Missing => None,
+            TimelineTimestamp::Known(ts) => Some(*ts),
+        }
+    }
+}
+
+impl From<Option<u64>> for TimelineTimestamp {
+    fn from(value: Option<u64>) -> Self {
+        match value {
+            Some(ts) => TimelineTimestamp::Known(ts),
+            None => TimelineTimestamp::Missing,
+        }
+    }
+}
+
+/// Typed read model of a market's lifecycle transition times.
+///
+/// Each field is a [`TimelineTimestamp`] so callers can distinguish a known
+/// transition time from one that has not occurred or is unavailable for
+/// older markets.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketTimeline {
+    /// Time the market was created (unix seconds).
+    pub created_at: TimelineTimestamp,
+    /// Time betting was locked / closed (unix seconds).
+    pub locked_at: TimelineTimestamp,
+    /// Time the outcome was resolved (unix seconds).
+    pub resolved_at: TimelineTimestamp,
+    /// Time the market was finalized (unix seconds).
+    pub finalized_at: TimelineTimestamp,
+    /// Time the market was cancelled (unix seconds).
+    pub cancelled_at: TimelineTimestamp,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketResolved {

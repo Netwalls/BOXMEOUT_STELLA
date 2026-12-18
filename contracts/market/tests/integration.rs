@@ -31,9 +31,10 @@
 use market::types::{BetSide, Outcome};
 use market::MarketContractClient;
 use market_factory::{MarketFactory, MarketFactoryClient};
+use shared::event_parser::{parse_events, EventKind};
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
-    token, Address, Bytes, Env, String,
+    testutils::{Address as _, Events, Ledger},
+    token, Address, Bytes, Env, String, Vec,
 };
 use treasury::{Treasury, TreasuryClient};
 
