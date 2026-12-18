@@ -1,7 +1,9 @@
 "use client";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { Bet, BetSide, Market } from "@/lib/api";
+import { isWalletRejection } from "@/lib/errors";
 import { BetAmountInput } from "./BetAmountInput";
+import { CountdownTimer } from "./CountdownTimer";
 import { TransactionStatusModal, type TxStatus } from "./TransactionStatusModal";
 import { usePlaceBet } from "@/hooks/usePlaceBet";
 import { useWallet } from "@/hooks/useWallet";
@@ -17,6 +19,8 @@ const BASE_NETWORK_FEE_XLM = 0.00001;
 const RESOURCE_FEE_PER_XLM = 0.000002;
 /** Debounce delay before refreshing the fee estimate, in milliseconds. */
 const ESTIMATE_DEBOUNCE_MS = 400;
+/** setTimeout's maximum delay; longer waits are chained. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export interface BetFormProps {
   market: Market;
@@ -41,6 +45,49 @@ function simulateBet(amountXlm: number): FeeEstimate {
   return { networkFeeXlm, protocolFeeXlm, payoutXlm };
 }
 
+/** Epoch ms of the betting deadline, or null when it can't be parsed. */
+function deadlineMs(iso: string): number | null {
+  const ms = new Date(iso).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/** Exact closing time including the zone, e.g. "Jul 14, 2026, 8:00:00 PM UTC". */
+export function formatDeadline(iso: string): string {
+  const ms = deadlineMs(iso);
+  if (ms === null) return "Unavailable";
+  return new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "long" });
+}
+
+/**
+ * #1692 — true once `iso` has passed. Flips at the deadline itself (via a
+ * timer) so an open review reacts immediately, without per-second renders.
+ */
+function useDeadlinePassed(iso: string): boolean {
+  const target = deadlineMs(iso);
+  const [passed, setPassed] = useState(() => target !== null && Date.now() >= target);
+
+  useEffect(() => {
+    if (target === null) {
+      setPassed(false);
+      return;
+    }
+    let handle: ReturnType<typeof setTimeout>;
+    const check = () => {
+      const left = target - Date.now();
+      if (left <= 0) {
+        setPassed(true);
+        return;
+      }
+      setPassed(false);
+      handle = setTimeout(check, Math.min(left, MAX_TIMEOUT_MS));
+    };
+    check();
+    return () => clearTimeout(handle);
+  }, [target]);
+
+  return passed;
+}
+
 /** Amount input + side toggle wired to usePlaceBet, with modal transaction feedback. */
 export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
   const headingId = useId();
@@ -50,36 +97,15 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
   const [txStatus, setTxStatus] = useState<TxStatus | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
   const [txError, setTxError] = useState<string | null>(null);
+  /** #1693 — reason the wallet gave for declining; the draft is kept meanwhile. */
+  const [rejection, setRejection] = useState<string | null>(null);
   const [estimate, setEstimate] = useState<FeeEstimate | null>(null);
   const [isEstimating, setIsEstimating] = useState(false);
   const [reviewAddress, setReviewAddress] = useState<string | null>(null);
 
   const { placeBet, isLoading } = usePlaceBet(market.id, market.contractAddress);
   const { address } = useWallet();
-
-  // The review is bound to the account that was connected when it was opened.
-  // If the wallet changes before signing, the review becomes stale and must be
-  // re-confirmed under the new account.
-  const isReviewStale = reviewAddress !== null && reviewAddress !== address;
-  const displayAddress = reviewAddress ?? address;
-======>>> REPLACE
-
-<<<<<<< SEARCH
-  const allDisabled = isLocked || isLoading;
-  const canSubmit = !allDisabled && !!side && isAmountValid;
-=======
-  const allDisabled = isLocked || isLoading;
-  const canSubmit = !allDisabled && !!side && isAmountValid && !isReviewStale;
-
-  // Capture the connected account when a review becomes available, and refresh
-  // it whenever the wallet changes so the displayed details stay accurate.
-  useEffect(() => {
-    if (!isAmountValid || !side) {
-      setReviewAddress(null);
-      return;
-    }
-    setReviewAddress(address);
-  }, [isAmountValid, side, address]);
+  const deadlinePassed = useDeadlinePassed(market.bettingEndsAt);
 
   const isLocked = market.status !== "Open";
   const numericAmount = parseFloat(amount);
@@ -90,8 +116,25 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
     numericAmount >= MIN_AMOUNT_XLM &&
     numericAmount <= MAX_AMOUNT_XLM;
 
+  // The review is bound to the account that was connected when it was opened.
+  // If the wallet changes before signing, the review becomes stale and must be
+  // re-confirmed under the new account.
+  const isReviewStale = reviewAddress !== null && reviewAddress !== address;
+  const displayAddress = reviewAddress ?? address;
+  const isReviewOpen = isAmountValid && !!side;
+
   const allDisabled = isLocked || isLoading;
-  const canSubmit = !allDisabled && !!side && isAmountValid;
+  const canSubmit = !allDisabled && isReviewOpen && !isReviewStale && !deadlinePassed;
+
+  // Capture the connected account when a review becomes available, and refresh
+  // it whenever the wallet changes so the displayed details stay accurate.
+  useEffect(() => {
+    if (!isReviewOpen) {
+      setReviewAddress(null);
+      return;
+    }
+    setReviewAddress(address);
+  }, [isReviewOpen, address]);
 
   // Refresh the fee/resource estimate when the amount changes, debounced.
   useEffect(() => {
@@ -119,29 +162,51 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
     [estimate]
   );
 
-  async function handleSubmit() {
+  const deadline = deadlineMs(market.bettingEndsAt);
+
+  const handleSubmit = useCallback(async () => {
     if (!canSubmit || !side) return;
 
     const stroops = BigInt(Math.round(numericAmount * 1e7));
     setTxStatus("pending");
     setTxError(null);
     setTxHash(null);
+    setRejection(null);
 
     try {
       const bet = await placeBet(side, stroops);
       setTxStatus("success");
       setTxHash(bet.id);
       onBetPlaced?.(bet);
+      // The single point where the draft is cleared: a confirmed bet.
       setSide(null);
       setAmount("");
     } catch (e) {
+      if (isWalletRejection(e)) {
+        // Keep side + amount exactly as entered; explain and offer a retry.
+        setTxStatus(null);
+        setRejection(
+          e instanceof Error && e.message ? e.message : "You declined the request in your wallet."
+        );
+        return;
+      }
       setTxStatus("error");
       setTxError(e instanceof Error ? e.message : "Transaction failed.");
     }
-  }
+  }, [canSubmit, side, numericAmount, placeBet, onBetPlaced]);
 
   const focusRing =
     "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-800";
+
+  const submitLabel = isLoading
+    ? "Processing…"
+    : deadlinePassed && isReviewOpen
+    ? "Betting closed"
+    : isReviewStale
+    ? "Confirm with new account"
+    : rejection
+    ? "Try again"
+    : "Confirm Bet";
 
   return (
     <section aria-labelledby={headingId} className="bg-gray-800 rounded-xl p-4 w-full space-y-4">
@@ -162,7 +227,10 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
         <div className="grid grid-cols-2 gap-3">
           <button
             type="button"
-            onClick={() => setSide("FighterA")}
+            onClick={() => {
+              setSide("FighterA");
+              setRejection(null);
+            }}
             disabled={allDisabled}
             aria-pressed={side === "FighterA"}
             aria-label={`Bet on ${market.fighterA.name}`}
@@ -176,7 +244,10 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
           </button>
           <button
             type="button"
-            onClick={() => setSide("FighterB")}
+            onClick={() => {
+              setSide("FighterB");
+              setRejection(null);
+            }}
             disabled={allDisabled}
             aria-pressed={side === "FighterB"}
             aria-label={`Bet on ${market.fighterB.name}`}
@@ -194,7 +265,10 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
       <BetAmountInput
         value={amount}
         onChange={(v) => {
-          if (!allDisabled) setAmount(v);
+          if (!allDisabled) {
+            setAmount(v);
+            setRejection(null);
+          }
         }}
         min={MIN_AMOUNT_XLM}
         max={MAX_AMOUNT_XLM}
@@ -235,10 +309,59 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
         </dl>
       )}
 
+      {/* #1692 — exact deadline + countdown in the pre-signing review. Kept
+          outside the polite <dl> above so the countdown never re-announces. */}
+      {isReviewOpen && (
+        <div
+          className="rounded-lg bg-gray-900/60 p-3 text-sm space-y-1"
+          data-testid="bet-deadline"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-gray-400">Betting closes</span>
+            {deadline !== null ? (
+              <time dateTime={new Date(deadline).toISOString()} className="text-gray-200 text-right">
+                {formatDeadline(market.bettingEndsAt)}
+              </time>
+            ) : (
+              <span className="text-gray-500">Unavailable</span>
+            )}
+          </div>
+          {deadline !== null && (
+            <CountdownTimer
+              targetTimestamp={Math.floor(deadline / 1000)}
+              label="Time left"
+              expiredLabel="Closed"
+              quietTicks
+              expiredAnnouncement="Betting has closed. This bet can no longer be submitted."
+            />
+          )}
+        </div>
+      )}
+
+      {deadlinePassed && isReviewOpen && (
+        <p className="text-sm text-yellow-400" data-testid="deadline-passed">
+          Betting closed at {formatDeadline(market.bettingEndsAt)}. This bet can no longer be
+          submitted.
+        </p>
+      )}
+
       {isReviewStale && (
         <p role="alert" className="text-sm text-yellow-400">
           Wallet changed. Review the updated details and confirm again.
         </p>
+      )}
+
+      {rejection && (
+        <div
+          role="alert"
+          className="rounded-lg border border-yellow-700 bg-yellow-900/20 p-3 text-sm text-yellow-200"
+        >
+          <p className="font-medium">Signature declined in your wallet.</p>
+          <p className="text-xs mt-0.5">Reason: {rejection}</p>
+          <p className="text-xs mt-0.5">
+            Your pick and stake are saved. Try again when you&rsquo;re ready, or change them first.
+          </p>
+        </div>
       )}
 
       <button
@@ -247,7 +370,7 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
         disabled={!canSubmit}
         className={`w-full h-11 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-black font-semibold rounded-lg transition-colors ${focusRing}`}
       >
-        {isLoading ? "Processing…" : isReviewStale ? "Confirm with new account" : "Confirm Bet"}
+        {submitLabel}
       </button>
 
       {txStatus && (

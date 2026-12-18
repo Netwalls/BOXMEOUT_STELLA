@@ -7,6 +7,15 @@ import { CountdownTimer } from "./CountdownTimer";
 export interface MarketCardProps {
   market: Market;
   showOdds?: boolean;
+  /**
+   * #1683 — when provided, the card shows a "Compare" toggle. The toggle sits
+   * outside the card link so it isn't an interactive element nested in another.
+   */
+  onToggleCompare?: (market: Market) => void;
+  /** Whether this market is currently selected for comparison. */
+  compareSelected?: boolean;
+  /** True when the comparison limit is reached and this card isn't selected. */
+  compareLimitReached?: boolean;
 }
 
 /** Returns the bottom-section content for each market status */
@@ -85,8 +94,14 @@ function MarketCardFooter({ market }: { market: Market }): JSX.Element {
   }
 }
 
-export default function MarketCard({ market, showOdds = true }: MarketCardProps): JSX.Element {
-  return (
+export default function MarketCard({
+  market,
+  showOdds = true,
+  onToggleCompare,
+  compareSelected = false,
+  compareLimitReached = false,
+}: MarketCardProps): JSX.Element {
+  const card = (
     <Link
       href={`/markets/${market.id}`}
       aria-label={`${market.fighterA.name} versus ${market.fighterB.name}, ${market.status}`}
@@ -111,5 +126,41 @@ export default function MarketCard({ market, showOdds = true }: MarketCardProps)
       {/* Status-specific footer */}
       <MarketCardFooter market={market} />
     </Link>
+  );
+
+  if (!onToggleCompare) return card;
+
+  const fight = `${market.fighterA.name} vs ${market.fighterB.name}`;
+  const blocked = compareLimitReached && !compareSelected;
+  const limitHintId = `compare-limit-${market.id}`;
+
+  return (
+    <div className="flex flex-col gap-2">
+      {card}
+      <button
+        type="button"
+        onClick={() => {
+          if (!blocked) onToggleCompare(market);
+        }}
+        aria-pressed={compareSelected}
+        aria-disabled={blocked || undefined}
+        aria-describedby={blocked ? limitHintId : undefined}
+        aria-label={compareSelected ? `Remove ${fight} from comparison` : `Compare ${fight}`}
+        className={`self-start rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+          compareSelected
+            ? "bg-amber-500 text-black"
+            : blocked
+            ? "bg-gray-800 text-gray-500 cursor-not-allowed"
+            : "bg-gray-800 text-gray-300 hover:text-white border border-gray-700"
+        }`}
+      >
+        {compareSelected ? "✓ Comparing" : "Compare"}
+      </button>
+      {blocked && (
+        <span id={limitHintId} className="sr-only">
+          Two markets are already selected. Remove one to compare this market.
+        </span>
+      )}
+    </div>
   );
 }

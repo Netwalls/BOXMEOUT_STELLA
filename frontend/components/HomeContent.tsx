@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useMemo, useState, Suspense } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useMarkets } from "@/hooks/useMarkets";
 import { MarketFilterBar, STATUS_TABS, StatusTab, SortOption } from "@/components/MarketFilterBar";
 import { MarketList } from "@/components/MarketList";
 import { MarketStatus } from "@/lib/api";
+import { clearAllMarketListScroll, marketListScrollKey } from "@/lib/scrollRestoration";
 
 function parseStatusTab(value: string | null): StatusTab {
   if (STATUS_TABS.includes(value as StatusTab)) return value as StatusTab;
@@ -35,6 +36,23 @@ function HomeInner(): JSX.Element {
   );
 
   const { markets, isLoading, error } = useMarkets(filters);
+
+  // #1680 — the saved scroll position belongs to this exact filter set.
+  const scrollKey = marketListScrollKey({
+    status: statusTab !== "All" ? statusTab : undefined,
+    weightClass: weightClass || undefined,
+    sort: sort !== "newest" ? sort : undefined,
+  });
+
+  // When the filters change on this page, forget saved positions so the new
+  // results start fresh. Compared with the previous key (not run on mount) so
+  // returning from a market page doesn't wipe the position being restored.
+  const previousScrollKey = useRef(scrollKey);
+  useEffect(() => {
+    if (previousScrollKey.current === scrollKey) return;
+    previousScrollKey.current = scrollKey;
+    clearAllMarketListScroll();
+  }, [scrollKey]);
 
   // Build weight-class options from loaded markets
   const weightClasses = useMemo(() => {
@@ -113,6 +131,7 @@ function HomeInner(): JSX.Element {
         markets={markets}
         isLoading={isLoading}
         filter={statusTab !== "All" ? (statusTab as MarketStatus) : undefined}
+        scrollKey={scrollKey}
       />
     </>
   );

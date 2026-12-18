@@ -1,8 +1,17 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Market, MarketStatus } from "@/lib/api";
+import {
+  clearMarketListScroll,
+  readMarketListScroll,
+  saveMarketListScroll,
+} from "@/lib/scrollRestoration";
 import MarketCard from "./MarketCard";
 import { LoadingSkeleton } from "./LoadingSkeleton";
+import { MarketComparison } from "./MarketComparison";
+
+/** #1683 — at most this many markets can be compared at once. */
+export const MAX_COMPARE = 2;
 
 export interface MarketListProps {
   markets: Market[];
@@ -15,6 +24,12 @@ export interface MarketListProps {
   isLoadingMore?: boolean;
   /** Called when the bottom sentinel enters the viewport */
   onLoadMore?: () => void;
+  /**
+   * #1680 — identifies the active filter set. When given, the scroll position
+   * is saved on navigating into a market and restored on return to the same
+   * filter set. Omit to disable scroll restoration.
+   */
+  scrollKey?: string;
 }
 
 const EMPTY_STATE_MESSAGES: Record<MarketStatus, string> = {
@@ -40,8 +55,60 @@ export function MarketList({
   hasMore = false,
   isLoadingMore = false,
   onLoadMore,
+  scrollKey,
 }: MarketListProps): JSX.Element {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const restoredFor = useRef<string | null>(null);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+
+  // Apply filter client-side when provided
+  const filtered = filter ? markets.filter((m) => m.status === filter) : markets;
+  const visibleIds = filtered.map((m) => m.id).join("|");
+  const hasResults = !isLoading && filtered.length > 0;
+
+  // #1683 — drop compared markets that are no longer listed (e.g. new filters).
+  useEffect(() => {
+    const visible = new Set(visibleIds ? visibleIds.split("|") : []);
+    setCompareIds((prev) => {
+      const next = prev.filter((id) => visible.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [visibleIds]);
+
+  const toggleCompare = useCallback((m: Market) => {
+    setCompareIds((prev) => {
+      if (prev.includes(m.id)) return prev.filter((id) => id !== m.id);
+      if (prev.length >= MAX_COMPARE) return prev; // limit reached — no-op
+      return [...prev, m.id];
+    });
+  }, []);
+
+  // #1680 — remember the scroll position when leaving for a market page. A
+  // capturing listener sees clicks (and Enter on links) before navigation.
+  useEffect(() => {
+    const node = rootRef.current;
+    if (!node || !scrollKey) return;
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.('a[href^="/markets/"]')) {
+        saveMarketListScroll(scrollKey, window.scrollY);
+      }
+    };
+    node.addEventListener("click", onClick, true);
+    return () => node.removeEventListener("click", onClick, true);
+  }, [scrollKey, hasResults]);
+
+  // #1680 — once results for this filter set are rendered, jump back to the
+  // saved position (once), then forget it so a fresh visit starts at the top.
+  useEffect(() => {
+    if (!scrollKey || !hasResults || restoredFor.current === scrollKey) return;
+    restoredFor.current = scrollKey;
+    const y = readMarketListScroll(scrollKey);
+    if (y === null) return;
+    clearMarketListScroll(scrollKey);
+    window.scrollTo({ top: y, left: 0, behavior: "auto" });
+  }, [scrollKey, hasResults]);
 
   // Load the next page when the bottom sentinel scrolls into view.
   useEffect(() => {
@@ -68,9 +135,6 @@ export function MarketList({
     return <LoadingSkeleton variant="card" count={6} />;
   }
 
-  // Apply filter client-side when provided
-  const filtered = filter ? markets.filter((m) => m.status === filter) : markets;
-
   // Empty state — message and icon vary by active filter
   if (filtered.length === 0) {
     const icon = filter ? EMPTY_STATE_ICONS[filter] : "🥊";
@@ -92,11 +156,45 @@ export function MarketList({
     );
   }
 
+  const compared = compareIds
+    .map((id) => filtered.find((m) => m.id === id))
+    .filter((m): m is Market => m !== undefined);
+  const limitReached = compared.length >= MAX_COMPARE;
+
   return (
-    <div>
+    <div ref={rootRef}>
+      {compared.length > 0 && (
+        <MarketComparison
+          markets={compared}
+          onRemove={toggleCompare}
+          onClear={() => setCompareIds([])}
+        />
+      )}
+
+      {/* Announces selection changes once, rather than per card */}
+      <p role="status" aria-live="polite" className="sr-only" data-testid="compare-status">
+        {limitReached
+          ? `${MAX_COMPARE} of ${MAX_COMPARE} markets selected for comparison. Remove one to choose another.`
+          : compared.length > 0
+          ? `${compared.length} of ${MAX_COMPARE} markets selected for comparison.`
+          : ""}
+      </p>
+      {limitReached && (
+        <p className="mb-3 text-xs text-gray-400" aria-hidden="true">
+          Comparison limit reached ({MAX_COMPARE} of {MAX_COMPARE}). Remove a market to pick another.
+        </p>
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {filtered.map((m) => (
-          <MarketCard key={m.id} market={m} showOdds={m.status === "Open"} />
+          <MarketCard
+            key={m.id}
+            market={m}
+            showOdds={m.status === "Open"}
+            onToggleCompare={toggleCompare}
+            compareSelected={compareIds.includes(m.id)}
+            compareLimitReached={limitReached}
+          />
         ))}
       </div>
 
