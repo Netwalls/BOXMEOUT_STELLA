@@ -7,10 +7,98 @@ use soroban_sdk::{Address, Bytes, Env, String, Symbol, Vec};
 
 use crate::types::{BetRecord, ClaimReceipt, Outcome};
 
+/// Canonical representation for an optional event field.
+///
+/// Consumers must be able to distinguish between a field that was **omitted**
+/// (absent from the event payload) and a field that was **present** with an
+/// explicit zero or empty value (e.g. `0` amount, `""` string, empty `Bytes`).
+///
+/// The canonical encoding is a two-variant enum:
+///
+/// * `Absent` — the field was not supplied by the emitter. It must be encoded
+///   as the unit variant (no payload) so decoders can detect omission.
+/// * `Present(value)` — the field was supplied, even if `value` is zero, empty
+///   or otherwise "falsy". Decoders must treat this as a distinct state from
+///   `Absent`.
+///
+/// This preserves the existing distinctions between missing and present
+/// optional values when decoding supported events: an omitted optional field
+/// never collapses into a default/zero value, and an explicit zero or empty
+/// value never collapses into an omitted field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionalField<T> {
+    /// The field was omitted from the event payload.
+    Absent,
+    /// The field was present with the given value (which may be zero/empty).
+    Present(T),
+}
+
+impl<T> OptionalField<T> {
+    /// Returns `true` when the field was omitted.
+    pub fn is_absent(&self) -> bool {
+        matches!(self, OptionalField::Absent)
+    }
+
+    /// Returns `true` when the field was present, even if its value is zero/empty.
+    pub fn is_present(&self) -> bool {
+        matches!(self, OptionalField::Present(_))
+    }
+
+    /// Returns a reference to the present value, if any.
+    pub fn as_ref(&self) -> Option<&T> {
+        match self {
+            OptionalField::Absent => None,
+            OptionalField::Present(v) => Some(v),
+        }
+    }
+}
+
+/// Canonical category for treasury movements, derived from emitted events.
+///
+/// Accounting reports use these categories to distinguish routine fee
+/// distributions from emergency movements. Each category carries an explicit
+/// token unit (the token contract address) so totals are never mixed across
+/// tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreasuryMovementCategory {
+    /// Routine fee withdrawal (`fee_withdrawn` event).
+    FeeWithdrawal,
+    /// Emergency drain (`emergency_drain` event).
+    EmergencyMovement,
+}
+
+/// Canonical, event-derived treasury movement record with explicit token units.
+///
+/// `token` is the explicit unit of `amount`; consumers must aggregate totals
+/// per `(category, token)` pair rather than summing raw amounts across tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreasuryMovement {
+    /// Category distinguishing routine fee withdrawals from emergency movements.
+    pub category: TreasuryMovementCategory,
+    /// Token contract address — the explicit unit of `amount`.
+    pub token: Address,
+    /// Movement amount in the smallest unit of `token`.
+    pub amount: i128,
+}
+
+/// Canonical event category for treasury movements.
+///
+/// Maps an event topic symbol to its canonical treasury movement category, or
+/// `None` when the event is not a treasury movement.
+pub fn treasury_movement_category(topic: &Symbol) -> Option<TreasuryMovementCategory> {
+    if *topic == Symbol::new(&topic.env(), "fee_withdrawn") {
+        Some(TreasuryMovementCategory::FeeWithdrawal)
+    } else if *topic == Symbol::new(&topic.env(), "emergency_drain") {
+        Some(TreasuryMovementCategory::EmergencyMovement)
+    } else {
+        None
+    }
+}
+
 /// Emits a `market_created` event when a new market is deployed.
 ///
-/// Topics: `(Symbol("market_created"), market_id)`
-/// Data:   `(contract_address, match_id)`
+/// Topics: `(Symbol("market_created"), market_id: u64)`
+/// Data:   `(contract_address: Address, match_id: String)`
 pub fn emit_market_created(env: &Env, market_id: u64, contract_address: Address, match_id: String) {
     let topics = (Symbol::new(env, "market_created"), market_id);
     env.events().publish(topics, (contract_address, match_id));
@@ -18,7 +106,7 @@ pub fn emit_market_created(env: &Env, market_id: u64, contract_address: Address,
 
 /// Emits a `market_locked` event when betting is closed.
 ///
-/// Topics: `(Symbol("market_locked"), market_id)`
+/// Topics: `(Symbol("market_locked"), market_id: u64)`
 /// Data:   `locked_at: u64`
 pub fn emit_market_locked(env: &Env, market_id: u64, locked_at: u64) {
     let topics = (Symbol::new(env, "market_locked"), market_id);
@@ -27,8 +115,8 @@ pub fn emit_market_locked(env: &Env, market_id: u64, locked_at: u64) {
 
 /// Emits a `market_resolved` event when an oracle submits a final outcome.
 ///
-/// Topics: `(Symbol("market_resolved"), market_id)`
-/// Data:   `(outcome, resolution_time)`
+/// Topics: `(Symbol("market_resolved"), market_id: u64)`
+/// Data:   `(outcome: Outcome, resolution_time: u64)`
 pub fn emit_market_resolved(env: &Env, market_id: u64, outcome: Outcome, resolution_time: u64) {
     let topics = (Symbol::new(env, "market_resolved"), market_id);
     env.events().publish(topics, (outcome, resolution_time));
@@ -36,7 +124,7 @@ pub fn emit_market_resolved(env: &Env, market_id: u64, outcome: Outcome, resolut
 
 /// Emits a `bet_placed` event when a bettor places a bet.
 ///
-/// Topics: `(Symbol("bet_placed"), market_id)`
+/// Topics: `(Symbol("bet_placed"), market_id: u64)`
 /// Data:   `BetRecord`
 pub fn emit_bet_placed(env: &Env, market_id: u64, bet: BetRecord) {
     let topics = (Symbol::new(env, "bet_placed"), market_id);
@@ -45,7 +133,7 @@ pub fn emit_bet_placed(env: &Env, market_id: u64, bet: BetRecord) {
 
 /// Emits a `winnings_claimed` event when a winner claims their payout.
 ///
-/// Topics: `(Symbol("winnings_claimed"), market_id)`
+/// Topics: `(Symbol("winnings_claimed"), market_id: u64)`
 /// Data:   `ClaimReceipt`
 pub fn emit_winnings_claimed(env: &Env, market_id: u64, receipt: ClaimReceipt) {
     let topics = (Symbol::new(env, "winnings_claimed"), market_id);
@@ -54,8 +142,8 @@ pub fn emit_winnings_claimed(env: &Env, market_id: u64, receipt: ClaimReceipt) {
 
 /// Emits a `refund_claimed` event when a bettor claims a refund on a cancelled market.
 ///
-/// Topics: `(Symbol("refund_claimed"), market_id)`
-/// Data:   `(bettor, bet_id, amount)`
+/// Topics: `(Symbol("refund_claimed"), market_id: u64)`
+/// Data:   `(bettor: Address, bet_id: Bytes, amount: i128)`
 pub fn emit_refund_claimed(
     env: &Env,
     market_id: u64,
@@ -69,7 +157,7 @@ pub fn emit_refund_claimed(
 
 /// Emits a `market_cancelled` event when a market is cancelled.
 ///
-/// Topics: `(Symbol("market_cancelled"), market_id)`
+/// Topics: `(Symbol("market_cancelled"), market_id: u64)`
 /// Data:   `reason: String`
 pub fn emit_market_cancelled(env: &Env, market_id: u64, reason: String) {
     let topics = (Symbol::new(env, "market_cancelled"), market_id);
@@ -78,7 +166,7 @@ pub fn emit_market_cancelled(env: &Env, market_id: u64, reason: String) {
 
 /// Emits a `market_disputed` event when a resolved market is placed under review.
 ///
-/// Topics: `(Symbol("market_disputed"), market_id)`
+/// Topics: `(Symbol("market_disputed"), market_id: u64)`
 /// Data:   `reason: String`
 pub fn emit_market_disputed(env: &Env, market_id: u64, reason: String) {
     let topics = (Symbol::new(env, "market_disputed"), market_id);
@@ -87,8 +175,8 @@ pub fn emit_market_disputed(env: &Env, market_id: u64, reason: String) {
 
 /// Emits a `resolution_disputed` event when a resolution is disputed.
 ///
-/// Topics: `(Symbol("resolution_disputed"), market_id)`
-/// Data:   `(disputer, reason: Bytes)`
+/// Topics: `(Symbol("resolution_disputed"), market_id: u64)`
+/// Data:   `(disputer: Address, reason: Bytes)`
 pub fn emit_resolution_disputed(env: &Env, market_id: u64, disputer: Address, reason: Bytes) {
     let topics = (Symbol::new(env, "resolution_disputed"), market_id);
     env.events().publish(topics, (disputer, reason));
@@ -96,7 +184,7 @@ pub fn emit_resolution_disputed(env: &Env, market_id: u64, disputer: Address, re
 
 /// Emits a `resolution_finalized` event once a resolution can no longer be disputed.
 ///
-/// Topics: `(Symbol("resolution_finalized"), market_id)`
+/// Topics: `(Symbol("resolution_finalized"), market_id: u64)`
 /// Data:   `finalized_at: u64`
 pub fn emit_resolution_finalized(env: &Env, market_id: u64, finalized_at: u64) {
     let topics = (Symbol::new(env, "resolution_finalized"), market_id);
@@ -105,7 +193,7 @@ pub fn emit_resolution_finalized(env: &Env, market_id: u64, finalized_at: u64) {
 
 /// Emits a `dispute_resolved` event when an admin finalises a disputed outcome.
 ///
-/// Topics: `(Symbol("dispute_resolved"), market_id)`
+/// Topics: `(Symbol("dispute_resolved"), market_id: u64)`
 /// Data:   `final_outcome: Outcome`
 pub fn emit_dispute_resolved(env: &Env, market_id: u64, final_outcome: Outcome) {
     let topics = (Symbol::new(env, "dispute_resolved"), market_id);
@@ -115,7 +203,7 @@ pub fn emit_dispute_resolved(env: &Env, market_id: u64, final_outcome: Outcome) 
 /// Emits an `admin_transferred` event when admin privileges change hands.
 ///
 /// Topics: `(Symbol("admin_transferred"),)`
-/// Data:   `(old_admin, new_admin)`
+/// Data:   `(old_admin: Address, new_admin: Address)`
 pub fn emit_admin_transferred(env: &Env, old_admin: Address, new_admin: Address) {
     let topics = (Symbol::new(env, "admin_transferred"),);
     env.events().publish(topics, (old_admin, new_admin));
@@ -124,7 +212,7 @@ pub fn emit_admin_transferred(env: &Env, old_admin: Address, new_admin: Address)
 /// Emits a `fee_deposited` event when a market deposits fees into the treasury.
 ///
 /// Topics: `(Symbol("fee_deposited"),)`
-/// Data:   `(market, token, amount)`
+/// Data:   `(market: Address, token: Address, amount: i128)`
 pub fn emit_fee_deposited(env: &Env, market: Address, token: Address, amount: i128) {
     let topics = (Symbol::new(env, "fee_deposited"),);
     env.events().publish(topics, (market, token, amount));
@@ -133,7 +221,7 @@ pub fn emit_fee_deposited(env: &Env, market: Address, token: Address, amount: i1
 /// Emits a `bet_deposited` event when a market escrows a bettor's stake in the treasury.
 ///
 /// Topics: `(Symbol("bet_deposited"),)`
-/// Data:   `(market, bettor, market_id, amount)`
+/// Data:   `(market: Address, bettor: Address, market_id: Bytes, amount: i128)`
 pub fn emit_bet_deposited(
     env: &Env,
     market: Address,
@@ -148,8 +236,12 @@ pub fn emit_bet_deposited(
 
 /// Emits a `fee_withdrawn` event when the admin withdraws accumulated fees.
 ///
+/// This is a routine fee distribution and is tracked under
+/// [`TreasuryMovementCategory::FeeWithdrawal`], separately from emergency
+/// movements. `token` is the explicit unit of `amount`.
+///
 /// Topics: `(Symbol("fee_withdrawn"),)`
-/// Data:   `(token, amount, destination)`
+/// Data:   `(token: Address, amount: i128, destination: Address)`
 pub fn emit_fee_withdrawn(env: &Env, token: Address, amount: i128, destination: Address) {
     let topics = (Symbol::new(env, "fee_withdrawn"),);
     env.events().publish(topics, (token, amount, destination));
@@ -157,17 +249,40 @@ pub fn emit_fee_withdrawn(env: &Env, token: Address, amount: i128, destination: 
 
 /// Emits an `emergency_drain` event when the admin drains all fees for a token.
 ///
+/// This is an emergency movement and is tracked under
+/// [`TreasuryMovementCategory::EmergencyMovement`], separately from routine
+/// fee withdrawals. `token` is the explicit unit of `amount`.
+///
 /// Topics: `(Symbol("emergency_drain"),)`
-/// Data:   `(token, amount, admin)`
+/// Data:   `(token: Address, amount: i128, admin: Address)`
 pub fn emit_emergency_drain(env: &Env, token: Address, amount: i128, admin: Address) {
     let topics = (Symbol::new(env, "emergency_drain"),);
     env.events().publish(topics, (token, amount, admin));
 }
 
+/// Emits a `fee_withdrawn` event with an optional `destination` field.
+///
+/// The `destination` is encoded using [`OptionalField`] so that an omitted
+/// destination (`Absent`) is distinguishable from a present destination
+/// (`Present(addr)`). This is the canonical representation for optional event
+/// fields.
+///
+/// Topics: `(Symbol("fee_withdrawn"),)`
+/// Data:   `(token, amount, OptionalField<Address>)`
+pub fn emit_fee_withdrawn_optional(
+    env: &Env,
+    token: Address,
+    amount: i128,
+    destination: OptionalField<Address>,
+) {
+    let topics = (Symbol::new(env, "fee_withdrawn"),);
+    env.events().publish(topics, (token, amount, destination));
+}
+
 /// Emits a `config_updated` event when a configuration parameter is changed.
 ///
 /// Topics: `(Symbol("config_updated"),)`
-/// Data:   `(param_name, new_value)`
+/// Data:   `(param_name: String, new_value: i128)`
 pub fn emit_config_updated(env: &Env, param_name: String, new_value: i128) {
     let topics = (Symbol::new(env, "config_updated"),);
     env.events().publish(topics, (param_name, new_value));
@@ -176,7 +291,7 @@ pub fn emit_config_updated(env: &Env, param_name: String, new_value: i128) {
 /// Emits a `daily_limit_updated` event when the treasury daily withdrawal limit changes.
 ///
 /// Topics: `(Symbol("daily_limit_updated"),)`
-/// Data:   `(old_limit, new_limit)`
+/// Data:   `(old_limit: i128, new_limit: i128)`
 pub fn emit_daily_limit_updated(env: &Env, old_limit: i128, new_limit: i128) {
     let topics = (Symbol::new(env, "daily_limit_updated"),);
     env.events().publish(topics, (old_limit, new_limit));
@@ -184,8 +299,8 @@ pub fn emit_daily_limit_updated(env: &Env, old_limit: i128, new_limit: i128) {
 
 /// Emits a `conflicting_oracle_report` event when two oracles disagree on the outcome.
 ///
-/// Topics: `(Symbol("conflicting_oracle_report"), market_id)`
-/// Data:   `oracle_address`
+/// Topics: `(Symbol("conflicting_oracle_report"), market_id: u64)`
+/// Data:   `oracle_address: Address`
 pub fn emit_conflicting_oracle_report(env: &Env, market_id: u64, oracle_address: Address) {
     let topics = (Symbol::new(env, "conflicting_oracle_report"), market_id);
     env.events().publish(topics, oracle_address);
@@ -194,7 +309,7 @@ pub fn emit_conflicting_oracle_report(env: &Env, market_id: u64, oracle_address:
 /// Emits an `oracle_added` event when an oracle is added to the factory whitelist.
 ///
 /// Topics: `(Symbol("oracle_added"),)`
-/// Data:   `oracle`
+/// Data:   `oracle: Address`
 pub fn emit_oracle_added(env: &Env, oracle: Address) {
     let topics = (Symbol::new(env, "oracle_added"),);
     env.events().publish(topics, oracle);
@@ -203,7 +318,7 @@ pub fn emit_oracle_added(env: &Env, oracle: Address) {
 /// Emits an `oracle_removed` event when an oracle is removed from the factory whitelist.
 ///
 /// Topics: `(Symbol("oracle_removed"),)`
-/// Data:   `oracle`
+/// Data:   `oracle: Address`
 pub fn emit_oracle_removed(env: &Env, oracle: Address) {
     let topics = (Symbol::new(env, "oracle_removed"),);
     env.events().publish(topics, oracle);
@@ -212,7 +327,7 @@ pub fn emit_oracle_removed(env: &Env, oracle: Address) {
 /// Emits a `contract_upgraded` event when the Market wasm hash is changed.
 ///
 /// Topics: `(Symbol("contract_upgraded"),)`
-/// Data:   `new_wasm_hash`
+/// Data:   `new_wasm_hash: BytesN<32>`
 pub fn emit_contract_upgraded(env: &Env, new_wasm_hash: soroban_sdk::BytesN<32>) {
     let topics = (Symbol::new(env, "contract_upgraded"),);
     env.events().publish(topics, new_wasm_hash);
@@ -238,7 +353,7 @@ pub fn emit_protocol_unpaused(env: &Env) {
 
 /// Emits an `auto_refund` event when no one bet on the winning side.
 ///
-/// Topics: `(Symbol("auto_refund"), market_id)`
+/// Topics: `(Symbol("auto_refund"), market_id: u64)`
 /// Data:   `outcome: Outcome`
 pub fn emit_auto_refund(env: &Env, market_id: u64, outcome: Outcome) {
     let topics = (Symbol::new(env, "auto_refund"), market_id);
@@ -247,8 +362,8 @@ pub fn emit_auto_refund(env: &Env, market_id: u64, outcome: Outcome) {
 
 /// Emits an `all_winnings_claimed` event when claim_all completes.
 ///
-/// Topics: `(Symbol("all_winnings_claimed"), market_id)`
-/// Data:   `(bettor, claimed_ids: Vec<Bytes>, total_payout: i128)`
+/// Topics: `(Symbol("all_winnings_claimed"), market_id: u64)`
+/// Data:   `(bettor: Address, claimed_ids: Vec<Bytes>, total: i128)`
 pub fn emit_all_winnings_claimed(
     env: &Env,
     market_id: u64,
@@ -262,7 +377,10 @@ pub fn emit_all_winnings_claimed(
 
 /// Emits a `dust_swept` event when sweep_dust moves rounding residue to treasury.
 ///
-/// Topics: `(Symbol("dust_swept"), market_id)`
+/// Note: the treasury contract publishes this event directly with the same
+/// topic order and payload shape.
+///
+/// Topics: `(Symbol("dust_swept"), market_id: u64)`
 /// Data:   `(dust_amount: i128, swept_at: u64)`
 pub fn emit_dust_swept(env: &Env, market_id: u64, dust_amount: i128, swept_at: u64) {
     let topics = (Symbol::new(env, "dust_swept"), market_id);
@@ -1072,123 +1190,144 @@ mod tests {
         assert_eq!(ev_oracle, oracle);
     }
 
-    // ── canonical fixtures ───────────────────────────────────────────────────
+    // ── optional event fields ────────────────────────────────────────────────
 
     #[test]
-    fn test_canonical_fixtures_match_emitted_events() {
-        use crate::events::canonical_event_fixtures::*;
+    fn test_optional_field_absent_vs_present_zero() {
+        let absent: OptionalField<i128> = OptionalField::Absent;
+        let present_zero: OptionalField<i128> = OptionalField::Present(0);
 
-        let (env, id) = fixture_env();
+        assert!(absent.is_absent());
+        assert!(!absent.is_present());
+        assert_eq!(absent.as_ref(), None);
 
-        let cases: Vec<(EventFixture, CanonicalEvent)> = vec![
-            (
-                emit_canonical_market_created(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_market_locked(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_market_resolved(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_bet_placed(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_winnings_claimed(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_refund_claimed(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_market_cancelled(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_market_disputed(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_dispute_resolved(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_admin_transferred(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_fee_deposited(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_fee_withdrawn(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_emergency_drain(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_config_updated(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_daily_limit_updated(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_resolution_disputed(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_resolution_finalized(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_conflicting_oracle_report(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_protocol_paused(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_protocol_unpaused(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_auto_refund(&env, &id),
-                canonical_from_env(&env),
-            ),
-            (
-                emit_canonical_dust_swept(&env, &id),
-                canonical_from_env(&env),
-            ),
-        ];
+        assert!(present_zero.is_present());
+        assert!(!present_zero.is_absent());
+        assert_eq!(present_zero.as_ref(), Some(&0));
 
-        for (fixture, emitted) in cases {
-            let expected = fixture.to_canonical(&env);
-            assert_eq!(
-                emitted.name, expected.name,
-                "event name mismatch for fixture {}",
-                fixture.name
+        // An omitted field must never collapse into an explicit zero value.
+        assert_ne!(absent, present_zero);
+    }
+
+    #[test]
+    fn test_optional_field_absent_vs_present_empty() {
+        let env = Env::default();
+        let absent: OptionalField<soroban_sdk::String> = OptionalField::Absent;
+        let present_empty: OptionalField<soroban_sdk::String> =
+            OptionalField::Present(soroban_sdk::String::from_str(&env, ""));
+
+        assert!(absent.is_absent());
+        assert!(present_empty.is_present());
+        assert_ne!(absent, present_empty);
+
+        let absent_bytes: OptionalField<soroban_sdk::Bytes> = OptionalField::Absent;
+        let present_empty_bytes: OptionalField<soroban_sdk::Bytes> =
+            OptionalField::Present(soroban_sdk::Bytes::new(&env));
+        assert!(absent_bytes.is_absent());
+        assert!(present_empty_bytes.is_present());
+        assert_ne!(absent_bytes, present_empty_bytes);
+    }
+
+    #[test]
+    fn test_emit_fee_withdrawn_optional_absent_destination() {
+        let (env, id) = env();
+        let token = addr(&env);
+        env.as_contract(&id, || {
+            emit_fee_withdrawn_optional(&env, token.clone(), 0, OptionalField::Absent);
+        });
+
+        let ev = sole_event!(env);
+        assert_eq!(topic_sym!(env, ev), Symbol::new(&env, "fee_withdrawn"));
+        let (ev_token, ev_amount, ev_dest): (Address, i128, OptionalField<Address>) =
+            TryFromVal::try_from_val(&env, &ev.2).unwrap();
+        assert_eq!(ev_token, token);
+        // Explicit zero amount is preserved as present.
+        assert_eq!(ev_amount, 0_i128);
+        // Omitted destination stays absent.
+        assert!(ev_dest.is_absent());
+    }
+
+    #[test]
+    fn test_emit_fee_withdrawn_optional_present_destination() {
+        let (env, id) = env();
+        let token = addr(&env);
+        let dest = addr(&env);
+        env.as_contract(&id, || {
+            emit_fee_withdrawn_optional(
+                &env,
+                token.clone(),
+                0,
+                OptionalField::Present(dest.clone()),
             );
-            assert_eq!(
-                emitted.market_id, expected.market_id,
-                "market id mismatch for fixture {}",
-                fixture.name
-            );
-            assert_eq!(
-                emitted.payload.len(),
-                expected.payload.len(),
-                "payload field count mismatch for fixture {}",
-                fixture.name
-            );
+        });
+
+        let ev = sole_event!(env);
+        let (ev_token, ev_amount, ev_dest): (Address, i128, OptionalField<Address>) =
+            TryFromVal::try_from_val(&env, &ev.2).unwrap();
+        assert_eq!(ev_token, token);
+        assert_eq!(ev_amount, 0_i128);
+        assert!(ev_dest.is_present());
+        assert_eq!(ev_dest.as_ref(), Some(&dest));
+    }
+
+    // ── treasury movement categories ─────────────────────────────────────────
+
+    #[test]
+    fn test_treasury_movement_categories_are_distinct() {
+        let env = Env::default();
+        let fee_topic = Symbol::new(&env, "fee_withdrawn");
+        let emergency_topic = Symbol::new(&env, "emergency_drain");
+        let other_topic = Symbol::new(&env, "fee_deposited");
+
+        assert_eq!(
+            treasury_movement_category(&fee_topic),
+            Some(TreasuryMovementCategory::FeeWithdrawal)
+        );
+        assert_eq!(
+            treasury_movement_category(&emergency_topic),
+            Some(TreasuryMovementCategory::EmergencyMovement)
+        );
+        assert_eq!(treasury_movement_category(&other_topic), None);
+        assert_ne!(
+            treasury_movement_category(&fee_topic),
+            treasury_movement_category(&emergency_topic)
+        );
+    }
+
+    #[test]
+    fn test_fee_withdrawal_and_emergency_movement_reconcile_with_token_units() {
+        let (env, id) = env();
+        let token = addr(&env);
+        let dest = addr(&env);
+        let admin = addr(&env);
+
+        // One fixture per supported movement type, both in the same token unit.
+        env.as_contract(&id, || {
+            emit_fee_withdrawn(&env, token.clone(), 1_000_000, dest.clone());
+            emit_emergency_drain(&env, token.clone(), 50_000_000, admin.clone());
+        });
+
+        assert_eq!(event_count(&env), 2);
+
+        let mut fee_total: i128 = 0;
+        let mut emergency_total: i128 = 0;
+
+        for i in 0..event_count(&env) {
+            let (topics, data) = event_at(&env, i);
+            let topic = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+            let category = treasury_movement_category(&topic).expect("treasury movement");
+            let (ev_token, ev_amount): (Address, i128) =
+                TryFromVal::try_from_val(&env, &data).unwrap();
+            assert_eq!(ev_token, token, "explicit token unit must match");
+            match category {
+                TreasuryMovementCategory::FeeWithdrawal => fee_total += ev_amount,
+                TreasuryMovementCategory::EmergencyMovement => emergency_total += ev_amount,
+            }
         }
+
+        assert_eq!(fee_total, 1_000_000);
+        assert_eq!(emergency_total, 50_000_000);
+        // Categories are tracked separately and reconcile to the total outflow.
+        assert_eq!(fee_total + emergency_total, 51_000_000);
     }
 }

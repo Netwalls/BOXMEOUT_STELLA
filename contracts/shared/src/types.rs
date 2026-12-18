@@ -253,6 +253,22 @@ pub struct FightDetails {
     pub title_fight: bool,
 }
 
+/// Public snapshot of the treasury fee parameters.
+///
+/// Exposes the current fee rate in basis points alongside the denominator used
+/// to interpret it and the address that receives collected fees, so callers can
+/// render an accounting preview without replicating the basis-point convention.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeeSchedule {
+    /// Current fee rate in basis points.
+    pub fee_bp: u32,
+    /// Basis-point denominator (1 bp = 1 / `bps_denominator`).
+    pub bps_denominator: u32,
+    /// Address that receives protocol fees.
+    pub fee_recipient: Address,
+}
+
 /// Legacy market configuration; prefer `ProtocolConfig`.
 #[contracttype]
 #[derive(Clone, Debug)]
