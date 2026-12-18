@@ -22,6 +22,36 @@ export interface DisputeModalProps {
   onClose: () => void;
 }
 
+/** Session storage prefix for unsent dispute explanations. */
+const DRAFT_KEY_PREFIX = "boxmeout_dispute_draft:";
+
+/**
+ * Drafts are scoped to one market and one wallet, so an explanation written for
+ * one bout is never shown for another, or for a different account.
+ */
+export function disputeDraftKey(marketId: string, address: string | null | undefined): string {
+  return `${DRAFT_KEY_PREFIX}${marketId}:${address ?? "no-wallet"}`;
+}
+
+function readDraft(key: string): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.sessionStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeDraft(key: string, text: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (text) window.sessionStorage.setItem(key, text);
+    else window.sessionStorage.removeItem(key);
+  } catch {
+    // Storage can be full or disabled; the draft then lives only in component state
+  }
+}
+
 export function DisputeModal({
   market,
   userBets = [],
@@ -29,13 +59,34 @@ export function DisputeModal({
   onDisputed,
   onClose,
 }: DisputeModalProps): JSX.Element | null {
-  const [reason, setReason] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const { address, signTransaction, isNetworkMismatched } = useWallet();
   const { addToast: showToast } = useToast();
   const dialogRef = useRef<HTMLDivElement>(null);
+
+  const draftKey = disputeDraftKey(market.id, address);
+  // The active editor holds the text together with the key it belongs to
+  const [editor, setEditor] = useState(() => ({ key: draftKey, text: readDraft(draftKey) }));
+  if (editor.key !== draftKey) {
+    // Market or wallet changed: switch the editor to that pair's draft
+    setEditor({ key: draftKey, text: readDraft(draftKey) });
+    setValidationError(null);
+  }
+  const reason = editor.key === draftKey ? editor.text : readDraft(draftKey);
+
+  const updateReason = useCallback(
+    (text: string) => {
+      setEditor({ key: draftKey, text });
+      writeDraft(draftKey, text);
+    },
+    [draftKey]
+  );
+
+  // Track the active key so late results from a previous market are not shown here
+  const activeKeyRef = useRef(draftKey);
+  activeKeyRef.current = draftKey;
 
   const eligibility = getDisputeEligibility(market, {
     hasWallet: Boolean(address),
@@ -48,8 +99,8 @@ export function DisputeModal({
   const hasUserBets = userBets.length > 0;
   const canSubmit = eligibility.eligible && !isSubmitting;
 
+  // Closing keeps the draft so the explanation is still there when the dialog reopens
   const handleClose = useCallback(() => {
-    setReason("");
     setValidationError(null);
     setAnnouncement("");
     onClose();
@@ -95,6 +146,7 @@ export function DisputeModal({
       return;
     }
 
+    const submittedKey = draftKey;
     setValidationError(null);
     setIsSubmitting(true);
 
@@ -110,12 +162,20 @@ export function DisputeModal({
       const signedXdr = await signTransaction(xdr);
       await submitTransaction(signedXdr);
 
+      // Only a confirmed submission clears the draft
+      writeDraft(submittedKey, "");
+      setEditor((prev) => (prev.key === submittedKey ? { key: submittedKey, text: "" } : prev));
       showToast("Dispute submitted successfully.", "success");
       onDisputed();
       handleClose();
     } catch (err) {
+      // Recoverable failure (rejected signature, dropped connection): keep the explanation
+      // so the user can edit and resubmit it
+      if (activeKeyRef.current !== submittedKey) return;
       const msg = err instanceof Error ? err.message : "Unknown error";
-      setValidationError(`Submission failed: ${msg}`);
+      setValidationError(
+        `Submission failed: ${msg}. Your explanation has been kept; you can try again.`
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -180,7 +240,7 @@ export function DisputeModal({
               value={reason}
               onChange={(e) => {
                 // Allow typing but flag over-limit in real time
-                setReason(e.target.value);
+                updateReason(e.target.value);
                 if (validationError) setValidationError(null);
               }}
               placeholder={`Describe why this result is incorrect (${MIN_REASON_CHARS}–${MAX_REASON_CHARS} characters)…`}
