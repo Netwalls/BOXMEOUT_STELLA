@@ -47,11 +47,130 @@ pub struct MarketContract;
 
 #[contractimpl]
 impl MarketContract {
+    /// Reads the stored [`Market`] record, tolerating legacy storage shapes.
+    ///
+    /// Markets created before additive schema changes may be missing fields that
+    /// were introduced later (for example `stake_sum_a` / `stake_sum_b`, which
+    /// back the O(1) dust sweep). Soroban's `#[contracttype]` decoding is
+    /// positional, so a legacy record can fail to decode into the current
+    /// [`Market`] struct. In that case we fall back to reading the raw stored
+    /// value and patching in the documented defaults for the missing additive
+    /// fields, while preserving every original stored value.
+    ///
+    /// Documented defaults for additive fields:
+    /// - `stake_sum_a` / `stake_sum_b`: `0` (no pre-computed winning stake sum
+    ///   was recorded; dust sweep treats the sum as zero, which is the
+    ///   conservative default).
     fn read_market(env: &Env) -> Market {
-        env.storage()
+        let raw: Val = env
+            .storage()
             .persistent()
             .get(&DataKey::MarketInfo)
-            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized))
+            .unwrap_or_else(|| panic_with_error!(env, ContractError::NotInitialized));
+
+        match Market::try_from_val(env, &raw) {
+            Ok(market) => market,
+            Err(_) => Self::decode_legacy_market(env, &raw),
+        }
+    }
+
+    /// Best-effort decode of a legacy `Market` record that predates additive
+    /// schema fields.
+    ///
+    /// Reads the stored map entry-by-entry, keeping every field that is present
+    /// verbatim and substituting the documented default for any missing
+    /// additive field. Panics with `NotInitialized` if the record is not a map
+    /// at all (i.e. genuinely corrupt storage).
+    fn decode_legacy_market(env: &Env, raw: &Val) -> Market {
+        let map: soroban_sdk::Map<Symbol, Val> = soroban_sdk::Map::try_from_val(env, raw)
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+
+        let get_required = |name: &str| -> Val {
+            let key = Symbol::new(env, name);
+            map.get(key.clone())
+                .unwrap_or_else(|| panic_with_error!(env, ContractError::NotInitialized))
+        };
+
+        let get_optional = |name: &str| -> Option<Val> {
+            let key = Symbol::new(env, name);
+            map.get(key)
+        };
+
+        let market_id: Bytes = Bytes::try_from_val(env, &get_required("market_id"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let fighter_a: Fighter = Fighter::try_from_val(env, &get_required("fighter_a"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let fighter_b: Fighter = Fighter::try_from_val(env, &get_required("fighter_b"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let scheduled_at: u64 = u64::try_from_val(env, &get_required("scheduled_at"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let betting_ends_at: u64 = u64::try_from_val(env, &get_required("betting_ends_at"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let created_at: u64 = u64::try_from_val(env, &get_required("created_at"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let created_by: Address = Address::try_from_val(env, &get_required("created_by"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let status: MarketStatus = MarketStatus::try_from_val(env, &get_required("status"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let pool_a: i128 = i128::try_from_val(env, &get_required("pool_a"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let pool_b: i128 = i128::try_from_val(env, &get_required("pool_b"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let total_pool: i128 = i128::try_from_val(env, &get_required("total_pool"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let protocol_fee_bp: u32 = u32::try_from_val(env, &get_required("protocol_fee_bp"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let oracle_address: Address = Address::try_from_val(env, &get_required("oracle_address"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let outcome: SettledOutcome = SettledOutcome::try_from_val(env, &get_required("outcome"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let fee_collector_address: Address =
+            Address::try_from_val(env, &get_required("fee_collector_address"))
+                .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let resolved_at: u64 = u64::try_from_val(env, &get_required("resolved_at"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let dispute_window_sec: u64 = u64::try_from_val(env, &get_required("dispute_window_sec"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let treasury: Address = Address::try_from_val(env, &get_required("treasury"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let bet_token: Address = Address::try_from_val(env, &get_required("bet_token"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+
+        // Additive fields: default to 0 when absent from a legacy record.
+        let stake_sum_a: i128 = match get_optional("stake_sum_a") {
+            Some(v) => i128::try_from_val(env, &v)
+                .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized)),
+            None => 0,
+        };
+        let stake_sum_b: i128 = match get_optional("stake_sum_b") {
+            Some(v) => i128::try_from_val(env, &v)
+                .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized)),
+            None => 0,
+        };
+
+        Market {
+            market_id,
+            fighter_a,
+            fighter_b,
+            scheduled_at,
+            betting_ends_at,
+            created_at,
+            created_by,
+            status,
+            pool_a,
+            pool_b,
+            total_pool,
+            protocol_fee_bp,
+            oracle_address,
+            outcome,
+            fee_collector_address,
+            resolved_at,
+            dispute_window_sec,
+            treasury,
+            bet_token,
+            stake_sum_a,
+            stake_sum_b,
+        }
     }
 
     fn write_market(env: &Env, market: &Market) {
@@ -502,11 +621,7 @@ impl MarketContract {
             return Err(ContractError::InvalidOracleSignature);
         }
 
-        let mut market: Market = env
-            .storage()
-            .persistent()
-            .get(&DataKey::MarketInfo)
-            .ok_or(ContractError::NotInitialized)?;
+        let mut market = Self::read_market(&env);
 
         if market.status != MarketStatus::Locked {
             return Err(ContractError::InvalidMarketStatus);
@@ -588,11 +703,7 @@ impl MarketContract {
             return Err(ContractError::NotYourBet);
         }
 
-        let market: Market = env
-            .storage()
-            .persistent()
-            .get(&DataKey::MarketInfo)
-            .ok_or(ContractError::NotInitialized)?;
+        let market = Self::read_market(&env);
         if market.status != MarketStatus::Resolved {
             return Err(ContractError::InvalidMarketStatus);
         }

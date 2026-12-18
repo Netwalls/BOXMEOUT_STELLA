@@ -1053,6 +1053,14 @@ mod tests {
         types::{BetRecord, BetSide, ClaimReceipt, Outcome},
     };
 
+    /// Returns the canonical fixture for the given event name, panicking if it
+    /// is missing. All parser tests consume these shared fixtures so that
+    /// duplicated scenarios cannot drift across contract crates.
+    fn fixture(env: &Env, name: &str) -> CanonicalEventFixture {
+        canonical_event_fixture(env, name)
+            .unwrap_or_else(|| panic!("missing canonical event fixture: {name}"))
+    }
+
     #[contract]
     struct Dummy;
     #[contractimpl]
@@ -1083,107 +1091,83 @@ mod tests {
     #[test]
     fn test_parse_market_created_event() {
         let (env, id) = setup();
-        let contract = addr(&env);
-        env.as_contract(&id, || {
-            emit_market_created(&env, 1, contract.clone(), s(&env, "FURY-USYK"));
-        });
+        let fx = fixture(&env, "market_created");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_market_created_event(&env, &ev.1, &ev.2).unwrap();
-        assert_eq!(parsed.market_id, 1);
-        assert_eq!(parsed.contract_address, contract);
-        assert_eq!(parsed.match_id, s(&env, "FURY-USYK"));
+        assert_eq!(parsed.market_id, fx.market_id);
+        assert_eq!(parsed.contract_address, fx.address("contract_address"));
+        assert_eq!(parsed.match_id, fx.string("match_id"));
     }
 
     #[test]
     fn test_parse_market_locked_event() {
         let (env, id) = setup();
-        env.as_contract(&id, || {
-            emit_market_locked(&env, 2, 900);
-        });
+        let fx = fixture(&env, "market_locked");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_market_locked_event(&env, &ev.1, &ev.2).unwrap();
-        assert_eq!(parsed.market_id, 2);
-        assert_eq!(parsed.locked_at, 900);
+        assert_eq!(parsed.market_id, fx.market_id);
+        assert_eq!(parsed.locked_at, fx.u64("locked_at"));
     }
 
     #[test]
     fn test_parse_market_resolved_event() {
         let (env, id) = setup();
-        env.as_contract(&id, || {
-            emit_market_resolved(&env, 3, Outcome::FighterA, 1_234);
-        });
+        let fx = fixture(&env, "market_resolved");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_market_resolved_event(&env, &ev.1, &ev.2).unwrap();
-        assert_eq!(parsed.market_id, 3);
-        assert_eq!(parsed.outcome, Outcome::FighterA);
-        assert_eq!(parsed.resolved_at, 1_234);
+        assert_eq!(parsed.market_id, fx.market_id);
+        assert_eq!(parsed.outcome, fx.outcome("outcome"));
+        assert_eq!(parsed.resolved_at, fx.u64("resolved_at"));
     }
 
     #[test]
     fn test_parse_bet_placed_event() {
         let (env, id) = setup();
-        let bettor = addr(&env);
-        let bet = BetRecord {
-            bet_id: soroban_sdk::Bytes::from_array(&env, &[4u8; 32]),
-            bettor: bettor.clone(),
-            market_id: 4,
-            side: BetSide::FighterB,
-            amount: 5_000_000,
-            placed_at: 1_000,
-            claimed: false,
-        };
-        env.as_contract(&id, || {
-            emit_bet_placed(&env, 4, bet.clone());
-        });
+        let fx = fixture(&env, "bet_placed");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_bet_placed_event(&env, &ev.1, &ev.2).unwrap();
-        assert_eq!(parsed.market_id, 4);
-        assert_eq!(parsed.bet.bettor, bettor);
-        assert_eq!(parsed.bet.amount, 5_000_000);
+        let expected: BetRecord = fx.bet_record("bet");
+        assert_eq!(parsed.market_id, fx.market_id);
+        assert_eq!(parsed.bet.bettor, expected.bettor);
+        assert_eq!(parsed.bet.amount, expected.amount);
+        assert_eq!(parsed.bet.side, expected.side);
     }
 
     #[test]
     fn test_parse_winnings_claimed_event() {
         let (env, id) = setup();
-        let bettor = addr(&env);
-        let receipt = ClaimReceipt {
-            bet_id: soroban_sdk::Bytes::from_array(&env, &[5u8; 32]),
-            bettor: bettor.clone(),
-            payout: 9_800_000,
-            claimed_at: 2_000,
-        };
-        env.as_contract(&id, || {
-            emit_winnings_claimed(&env, 5, receipt.clone());
-        });
+        let fx = fixture(&env, "winnings_claimed");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_winnings_claimed_event(&env, &ev.1, &ev.2).unwrap();
-        assert_eq!(parsed.market_id, 5);
-        assert_eq!(parsed.receipt.bettor, bettor);
-        assert_eq!(parsed.receipt.payout, 9_800_000);
+        let expected: ClaimReceipt = fx.claim_receipt("receipt");
+        assert_eq!(parsed.market_id, fx.market_id);
+        assert_eq!(parsed.receipt.bettor, expected.bettor);
+        assert_eq!(parsed.receipt.payout, expected.payout);
     }
 
     #[test]
     fn test_parse_refund_claimed_event() {
         let (env, id) = setup();
-        let bettor = addr(&env);
-        let bet_id = soroban_sdk::Bytes::from_array(&env, &[6u8; 32]);
-        env.as_contract(&id, || {
-            emit_refund_claimed(&env, 6, bettor.clone(), bet_id.clone(), 3_000_000);
-        });
+        let fx = fixture(&env, "refund_claimed");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_refund_claimed_event(&env, &ev.1, &ev.2).unwrap();
-        assert_eq!(parsed.market_id, 6);
-        assert_eq!(parsed.bettor, bettor);
-        assert_eq!(parsed.bet_id, bet_id);
-        assert_eq!(parsed.amount, 3_000_000);
+        assert_eq!(parsed.market_id, fx.market_id);
+        assert_eq!(parsed.bettor, fx.address("bettor"));
+        assert_eq!(parsed.bet_id, fx.bytes("bet_id"));
+        assert_eq!(parsed.amount, fx.i128("amount"));
     }
 
     #[test]
     fn test_parse_market_cancelled_event() {
         let (env, id) = setup();
-        env.as_contract(&id, || {
-            emit_market_cancelled(&env, 7, s(&env, "postponed"));
-        });
+        let fx = fixture(&env, "market_cancelled");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_market_cancelled_event(&env, &ev.1, &ev.2).unwrap();
         assert_eq!(parsed.market_id, 7);
@@ -1193,9 +1177,8 @@ mod tests {
     #[test]
     fn test_parse_market_disputed_event() {
         let (env, id) = setup();
-        env.as_contract(&id, || {
-            emit_market_disputed(&env, 8, s(&env, "conflict"));
-        });
+        let fx = fixture(&env, "market_disputed");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_market_disputed_event(&env, &ev.1, &ev.2).unwrap();
         assert_eq!(parsed.market_id, 8);
@@ -1205,23 +1188,19 @@ mod tests {
     #[test]
     fn test_parse_dispute_resolved_event() {
         let (env, id) = setup();
-        env.as_contract(&id, || {
-            emit_dispute_resolved(&env, 9, Outcome::Draw);
-        });
+        let fx = fixture(&env, "dispute_resolved");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_dispute_resolved_event(&env, &ev.1, &ev.2).unwrap();
-        assert_eq!(parsed.market_id, 9);
-        assert_eq!(parsed.final_outcome, Outcome::Draw);
+        assert_eq!(parsed.market_id, fx.market_id);
+        assert_eq!(parsed.final_outcome, fx.outcome("final_outcome"));
     }
 
     #[test]
     fn test_parse_resolution_disputed_event() {
         let (env, id) = setup();
-        let disputer = addr(&env);
-        let reason = soroban_sdk::Bytes::from_slice(&env, b"wrong winner");
-        env.as_contract(&id, || {
-            emit_resolution_disputed(&env, 10, disputer.clone(), reason.clone());
-        });
+        let fx = fixture(&env, "resolution_disputed");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_resolution_disputed_event(&env, &ev.1, &ev.2).unwrap();
         assert_eq!(parsed.market_id, 10);
@@ -1345,13 +1324,34 @@ mod tests {
     #[test]
     fn test_parse_resolution_finalized_event() {
         let (env, id) = setup();
-        env.as_contract(&id, || {
-            emit_resolution_finalized(&env, 11, 4_242);
-        });
+        let fx = fixture(&env, "resolution_finalized");
+        env.as_contract(&id, || fx.emit(&env));
         let ev = last_event!(env);
         let parsed = parse_resolution_finalized_event(&env, &ev.1, &ev.2).unwrap();
-        assert_eq!(parsed.market_id, 11);
-        assert_eq!(parsed.finalized_at, 4_242);
+        assert_eq!(parsed.market_id, fx.market_id);
+        assert_eq!(parsed.finalized_at, fx.u64("finalized_at"));
+    }
+
+    #[test]
+    fn test_canonical_fixture_fields_match_parsed_events() {
+        let (env, id) = setup();
+        let fx = fixture(&env, "market_resolved");
+        env.as_contract(&id, || fx.emit(&env));
+        let ev = last_event!(env);
+        let parsed = parse_market_resolved_event(&env, &ev.1, &ev.2).unwrap();
+
+        // Compare only the canonical fields; snapshot metadata such as
+        // timestamps or ledger metadata is intentionally ignored.
+        let canonical = fx.canonical_fields(&env);
+        assert_eq!(canonical.get(s(&env, "market_id")), Some(parsed.market_id.to_string()));
+        assert_eq!(
+            canonical.get(s(&env, "resolved_at")),
+            Some(parsed.resolved_at.to_string())
+        );
+        assert_eq!(
+            canonical.get(s(&env, "outcome")),
+            Some(fx.outcome("outcome").to_string())
+        );
     }
 
     #[test]
