@@ -1447,6 +1447,112 @@
         }
       }
     },
+    "/api/v1/leaderboard/rank/{address}": {
+      "get": {
+        "tags": [
+          "Leaderboard"
+        ],
+        "summary": "One wallet's rank among bettors for the period",
+        "parameters": [
+          {
+            "name": "address",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^G[A-Z0-9]{55}$"
+            }
+          },
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "7d",
+                "30d",
+                "all"
+              ],
+              "default": "all"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rank for the wallet. entry is null when the wallet is unranked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "period": {
+                          "type": "string",
+                          "enum": [
+                            "7d",
+                            "30d",
+                            "all"
+                          ]
+                        },
+                        "minBets": {
+                          "type": "integer"
+                        },
+                        "rankedBettors": {
+                          "type": "integer"
+                        },
+                        "entry": {
+                          "nullable": true,
+                          "type": "object",
+                          "properties": {
+                            "rank": {
+                              "type": "integer"
+                            },
+                            "bettor": {
+                              "type": "string"
+                            },
+                            "realisedProfit": {
+                              "type": "string",
+                              "description": "stroops, as a string"
+                            },
+                            "totalStaked": {
+                              "type": "string"
+                            },
+                            "totalPayout": {
+                              "type": "string"
+                            },
+                            "settledBets": {
+                              "type": "integer"
+                            },
+                            "wonBets": {
+                              "type": "integer"
+                            },
+                            "winRate": {
+                              "type": "number"
+                            },
+                            "roi": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid address or period"
+          }
+        }
+      }
+    },
     "/api/v1/leaderboard": {
       "get": {
         "tags": ["Leaderboard"],

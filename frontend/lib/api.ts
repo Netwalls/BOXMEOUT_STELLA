@@ -461,6 +461,44 @@ export async function fetchLeaderboard(period: LeaderboardPeriod): Promise<Leade
   return apiFetch(`/api/leaderboard?period=${period}`, z.array(leaderboardEntrySchema));
 }
 
+const leaderboardRankEntrySchema = z.object({
+  rank: z.number().int().positive(),
+  bettor: z.string(),
+  realisedProfit: z.string(), // stroops, as a string
+  totalStaked: z.string(),
+  totalPayout: z.string(),
+  settledBets: z.number().int().nonnegative(),
+  wonBets: z.number().int().nonnegative(),
+  winRate: z.number(),
+  roi: z.number(),
+});
+
+const leaderboardRankSchema = z.object({
+  period: z.enum(["7d", "30d", "all"]),
+  minBets: z.number().int().positive(),
+  rankedBettors: z.number().int().nonnegative(),
+  /** null when the wallet is unranked for the period. */
+  entry: leaderboardRankEntrySchema.nullable(),
+});
+
+export type LeaderboardRank = z.infer<typeof leaderboardRankSchema>;
+
+/**
+ * GET /api/leaderboard/rank/:address?period=7d|30d|all
+ * Returns one wallet's position across all qualifying bettors, not only the displayed page.
+ */
+export async function fetchLeaderboardRank(
+  address: string,
+  period: LeaderboardPeriod,
+  signal?: AbortSignal
+): Promise<LeaderboardRank> {
+  return apiFetch(
+    `/api/leaderboard/rank/${encodeURIComponent(address)}?period=${period}`,
+    leaderboardRankSchema,
+    { signal }
+  );
+}
+
 // ─── ADMIN ────────────────────────────────────────────────────────────────────
 
 export interface AdminMarketResolution {

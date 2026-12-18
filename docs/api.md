@@ -465,6 +465,8 @@ Platform-wide totals: `totalVolume` (sum of market pools), `totalPaidOut` (sum o
 | ------ | ---- | ----------- |
 | GET | `/api/leaderboard` | Top bettors ranked by realised profit. Query: `period=7d\|30d\|all` (default `all`, invalid values return `400`), `limit?` (max 100). Returns an array of entries. |
 
+| GET | `/api/leaderboard/rank/:address` | One wallet's rank among qualifying bettors (not limited to the displayed page). Query: `period=7d\|30d\|all` (default `all`). Returns `{ data: { period, minBets, rankedBettors, entry } }`; `entry` is `null` when unranked. Per-wallet, sent with `Cache-Control: private, no-store`. |
+
 `GET /api/bets/leaderboard` is a deprecated alias that still responds, with a `Deprecation` header pointing to `/api/leaderboard`. Remove callers before it is dropped.
 
 ## Admin
