@@ -17,6 +17,25 @@ export interface CreateBetDTO {
   txHash?: string;
 }
 
+/**
+ * B-183 (#1736): claimed and outstanding winning positions, split out so a
+ * partially claimed portfolio is visible. Existing summary fields are unchanged.
+ */
+export interface PortfolioClaimBreakdown {
+  /** Winning bets already claimed. */
+  claimedBets: number;
+  /** Recorded payouts on claimed winning bets (same value as totalWinnings). */
+  claimedAmount: bigint;
+  /** Winning bets not yet claimed. */
+  outstandingBets: number;
+  /**
+   * Stakes on unclaimed winning bets (same value as pendingClaims). The payout
+   * is not indexed until a claim is recorded, so the stake is the only figure
+   * the indexed data can establish.
+   */
+  outstandingStake: bigint;
+}
+
 export interface PortfolioSummary {
   totalStaked: bigint;
   totalWinnings: bigint;
@@ -24,6 +43,7 @@ export interface PortfolioSummary {
   activeBets: number;
   completedBets: number;
   roi: number;
+  claims: PortfolioClaimBreakdown;
 }
 
 export type LeaderboardPeriod = "7d" | "30d" | "all";
@@ -344,6 +364,12 @@ export async function getPortfolioSummary(address: string): Promise<PortfolioSum
       activeBets: 0,
       completedBets: 0,
       roi: 0,
+      claims: {
+        claimedBets: 0,
+        claimedAmount: 0n,
+        outstandingBets: 0,
+        outstandingStake: 0n,
+      },
     };
   }
 
@@ -352,6 +378,12 @@ export async function getPortfolioSummary(address: string): Promise<PortfolioSum
   let pendingClaims = 0n;
   let activeBets = 0;
   let completedBets = 0;
+  const claims: PortfolioClaimBreakdown = {
+    claimedBets: 0,
+    claimedAmount: 0n,
+    outstandingBets: 0,
+    outstandingStake: 0n,
+  };
 
   for (const bet of bets) {
     totalStaked += bet.amount;
@@ -374,6 +406,14 @@ export async function getPortfolioSummary(address: string): Promise<PortfolioSum
           // Won but not yet claimed — count as pending
           pendingClaims += bet.amount;
         }
+
+        if (bet.claimed) {
+          claims.claimedBets += 1;
+          claims.claimedAmount += bet.payout ?? 0n;
+        } else {
+          claims.outstandingBets += 1;
+          claims.outstandingStake += bet.amount;
+        }
       }
     } else {
       // Market still active (Open, Locked, Disputed)
@@ -393,6 +433,7 @@ export async function getPortfolioSummary(address: string): Promise<PortfolioSum
     activeBets,
     completedBets,
     roi,
+    claims,
   };
 }
 
