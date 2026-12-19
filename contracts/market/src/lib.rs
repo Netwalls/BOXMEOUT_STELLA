@@ -39,7 +39,10 @@ use shared::{events, errors::ContractError, market_id_to_u64};
 use soroban_sdk::{
     contract, contractimpl, contracttype, Address, Bytes, Env, IntoVal, String, Symbol, Vec,
 };
-use types::{Bet, BetSide, Fighter, Market, MarketStatus, Outcome, ProtocolConfig, SettledOutcome};
+use types::{
+    Bet, BetSide, Fighter, Market, MarketRules, MarketStatus, Outcome, ProtocolConfig,
+    SettledOutcome,
+};
 
 // ─── STORAGE KEYS ─────────────────────────────────────────────────────────────
 // DataKey::MarketInfo     -> Market
@@ -64,6 +67,10 @@ pub const CLAIM_WINDOW_SEC: u64 = 30 * 24 * 60 * 60;
 /// cost; a bettor cannot stuff an arbitrarily large blob into storage via the
 /// dispute flow (C-83).
 pub const MAX_DISPUTE_REASON_LEN: u32 = 512;
+
+/// Maximum number of bet IDs accepted in a single `get_bets_batch` call
+/// (C-170). Keeps the read's cost bounded regardless of caller input size.
+pub const MAX_BATCH_SIZE: u32 = 50;
 
 #[contracttype]
 pub enum DataKey {
