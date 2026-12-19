@@ -2,9 +2,11 @@ import type { Metadata } from "next";
 import { fetchMarketById, fetchMarketBets, fetchOddsHistory } from "@/lib/api";
 import { MarketDetailClient } from "@/components/MarketDetailClient";
 import { notFound } from "next/navigation";
+import { ODDS_RANGE_PARAM, isOddsRange } from "@/lib/oddsRange";
 
 interface Props {
   params: { id: string };
+  searchParams?: { [key: string]: string | string[] | undefined };
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
@@ -38,7 +40,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   };
 }
 
-export default async function MarketDetailPage({ params }: Props): Promise<JSX.Element> {
+export default async function MarketDetailPage({ params, searchParams }: Props): Promise<JSX.Element> {
   const [market, bets, oddsHistory] = await Promise.all([
     fetchMarketById(params.id).catch(() => null),
     fetchMarketBets(params.id).catch(() => []),
@@ -47,6 +49,10 @@ export default async function MarketDetailPage({ params }: Props): Promise<JSX.E
 
   if (!market) notFound();
 
+  // Shared links keep the discussed timeframe; unsupported values fall back to the default.
+  const rawRange = searchParams?.[ODDS_RANGE_PARAM];
+  const initialOddsRange = typeof rawRange === "string" && isOddsRange(rawRange) ? rawRange : undefined;
+
   return (
     <div className="container mx-auto px-4 py-8 max-w-4xl">
       <MarketDetailClient
@@ -54,6 +60,7 @@ export default async function MarketDetailPage({ params }: Props): Promise<JSX.E
         initialMarket={market}
         initialBets={bets}
         initialOddsHistory={oddsHistory}
+        initialOddsRange={initialOddsRange}
       />
     </div>
   );

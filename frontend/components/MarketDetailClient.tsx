@@ -1,4 +1,5 @@
 "use client";
+"use client";
 import { useState, useCallback } from "react";
 import dynamic from "next/dynamic";
 import { useMarket } from "@/hooks/useMarket";
@@ -13,9 +14,13 @@ import { MarketStatusBadge } from "@/components/MarketStatusBadge";
 import { CountdownTimer } from "@/components/CountdownTimer";
 import { DisputeModal } from "@/components/DisputeModal";
 import { LoadingSkeleton } from "@/components/LoadingSkeleton";
+import { LiveConnectionNotice } from "@/components/ActivityFeed";
 import { ResolutionTimeline } from "@/components/ResolutionTimeline";
-import { getResolutionStage } from "@/lib/resolution";
+import { CopyButton } from "@/components/CopyButton";
+import { copyToClipboard } from "@/lib/clipboard";
+import { getDisputeEligibility, getResolutionStage } from "@/lib/resolution";
 import { truncateAddress, stellarExpertContractUrl } from "@/lib/stellar";
+import { downloadIcsEvent } from "@/lib/ics";
 
 // recharts is only needed on this page; keep it out of the shared bundle
 const OutcomeChart = dynamic(
@@ -48,11 +53,68 @@ function BetHistoryRow({ bet }: { bet: Bet }): JSX.Element {
   );
 }
 
+interface AddToCalendarButtonProps {
+  market: Market;
+  /** Canonical URL for this market page. */
+  marketUrl: string;
+}
+
+/**
+ * Renders an "Add to Calendar" button that generates and downloads a `.ics`
+ * file containing the scheduled fight start time, title, and market URL.
+ *
+ * Hidden when `scheduledAt` is absent or not a valid date, so it never appears
+ * on markets without scheduling data.
+ */
+function AddToCalendarButton({ market, marketUrl }: AddToCalendarButtonProps): JSX.Element | null {
+  const title = `${market.fighterA.name} vs ${market.fighterB.name}`;
+
+  // Hide when scheduling data is unavailable or invalid
+  if (!market.scheduledAt) return null;
+  const scheduledDate = new Date(market.scheduledAt);
+  if (isNaN(scheduledDate.getTime())) return null;
+
+  const handleDownload = () => {
+    downloadIcsEvent({
+      title,
+      startUtc: market.scheduledAt,
+      url: marketUrl,
+    });
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleDownload}
+      aria-label={`Add ${title} to calendar`}
+      className="flex items-center gap-1.5 rounded-lg border border-gray-600 bg-gray-800 px-3 py-1.5 text-xs font-medium text-gray-300 hover:border-gray-400 hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900"
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        className="h-3.5 w-3.5"
+        fill="none"
+        viewBox="0 0 24 24"
+        stroke="currentColor"
+        strokeWidth={2}
+        aria-hidden="true"
+      >
+        <path
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
+        />
+      </svg>
+      Add to Calendar
+    </button>
+  );
+}
+
 export interface MarketDetailClientProps {
   marketId: string;
   initialMarket: Market;
   initialBets: Bet[];
   initialOddsHistory: import("@/lib/api").OddsSnapshot[];
+  initialOddsRange?: import("@/lib/oddsRange").OddsRange;
 }
 
 export function MarketDetailClient({
@@ -60,9 +122,10 @@ export function MarketDetailClient({
   initialMarket,
   initialBets,
   initialOddsHistory,
+  initialOddsRange,
 }: MarketDetailClientProps): JSX.Element {
   const { address } = useWallet();
-  const { market } = useMarket(marketId);
+  const { market, error: marketError, lastUpdatedAt, refetch: refetchMarket } = useMarket(marketId);
   const { bets: liveBets } = useMarketBets(marketId);
   const { addToast } = useToast();
   const [justPlaced, setJustPlaced] = useState<Bet[]>([]);
@@ -73,6 +136,11 @@ export function MarketDetailClient({
   const contractAddress = m.contractAddress || m.id;
   const oddsHistory = initialOddsHistory;
 
+  // A failed refresh means what is on screen may no longer match the chain.
+  // Keep showing the last good snapshot, but mark it and stop offering live actions.
+  const isSnapshotStale = Boolean(marketError);
+  const snapshotTime = lastUpdatedAt ? new Date(lastUpdatedAt).toLocaleTimeString() : null;
+
   const polledBets = liveBets.length ? liveBets : initialBets;
   // Show a bet placed this session immediately, ahead of the next bet-list poll
   const bets = [
@@ -80,8 +148,15 @@ export function MarketDetailClient({
     ...polledBets,
   ];
   const hasPosition = Boolean(address && bets.some((b) => b.bettor === address));
+  const userBetCount = address ? bets.filter((b) => b.bettor === address).length : 0;
 
-  const { poolA: livePoolA, poolB: livePoolB } = useMarketEvents(marketId, {
+  const {
+    poolA: livePoolA,
+    poolB: livePoolB,
+    connectionStatus,
+    reconnectAttempts,
+    retry: retryLiveConnection,
+  } = useMarketEvents(marketId, {
     hasPosition,
     initialStatus: m.status,
     marketTitle: `${m.fighterA.name} vs ${m.fighterB.name}`,
@@ -114,6 +189,14 @@ export function MarketDetailClient({
     else addToast("Could not copy link.", "error");
   }, [m.fighterA.name, m.fighterB.name, addToast]);
 
+  const handleContractCopyResult = useCallback(
+    (copied: boolean) => {
+      if (copied) addToast("Contract address copied to clipboard!", "success");
+      else addToast("Could not copy contract address.", "error");
+    },
+    [addToast]
+  );
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -122,6 +205,14 @@ export function MarketDetailClient({
           {m.fighterA.name} vs {m.fighterB.name}
         </h1>
         <MarketStatusBadge status={m.status} />
+        {isSnapshotStale && (
+          <span
+            className="rounded-full border border-amber-500 px-2 py-0.5 text-xs font-semibold text-amber-300"
+            title="The latest refresh failed. Status may have changed."
+          >
+            Snapshot · may be outdated
+          </span>
+        )}
 
         {/* Contract Address & Explorer Link */}
         {contractAddress && (
@@ -130,12 +221,13 @@ export function MarketDetailClient({
             <span className="font-mono text-gray-200" title={contractAddress}>
               {truncateAddress(contractAddress)}
             </span>
-            <button
-              type="button"
-              onClick={handleCopyContract}
-              aria-label={
-                copiedContract ? "Contract address copied" : "Copy contract address to clipboard"
-              }
+            <CopyButton
+              value={contractAddress}
+              label="Copy contract address to clipboard"
+              copiedLabel="Contract address copied"
+              copiedMessage="Copied contract address to clipboard"
+              failedMessage="Could not copy contract address"
+              onResult={handleContractCopyResult}
               className="p-1 text-gray-400 hover:text-white transition-colors rounded hover:bg-gray-800"
             />
             <a
@@ -186,34 +278,45 @@ export function MarketDetailClient({
           </svg>
           Share
         </button>
+        <AddToCalendarButton
+          market={m}
+          marketUrl={
+            typeof window !== "undefined"
+              ? window.location.href
+              : `${process.env.NEXT_PUBLIC_SITE_URL ?? ""}/markets/${marketId}`
+          }
+        />
       </div>
 
-      {/* Contract */}
-      <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
-        <span>Contract</span>
-        <code className="font-mono text-gray-300" title={m.contractAddress}>
-          {m.contractAddress.slice(0, 6)}…{m.contractAddress.slice(-6)}
-        </code>
-        <CopyButton
-          value={m.contractAddress}
-          label="Copy contract address"
-          copiedLabel="Contract address copied"
-          copiedMessage="Copied contract address to clipboard"
-          failedMessage="Could not copy contract address"
-          onResult={handleContractCopyResult}
-          className="rounded border border-gray-600 px-2 py-0.5 text-gray-300 hover:border-gray-400 hover:text-white transition-colors"
-        >
-          Copy
-        </CopyButton>
-        <a
-          href={stellarExpertContractUrl(m.contractAddress)}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-blue-400 hover:underline"
-        >
-          View on Stellar Expert
-          <span className="sr-only"> (opens in a new tab)</span>
-        </a>
+      {/* Data freshness: label the last successful update and flag failed refreshes */}
+      <div className="space-y-2">
+        <p className="text-xs text-gray-400">
+          {snapshotTime
+            ? `Last updated ${snapshotTime}`
+            : "Showing market data loaded with this page"}
+        </p>
+        {isSnapshotStale && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+          >
+            <span className="flex-1">
+              Live updates failed to refresh.{" "}
+              {snapshotTime
+                ? `Showing the market as of ${snapshotTime}.`
+                : "Showing the market as it was when this page loaded."}{" "}
+              Bet and dispute actions are paused until data is refreshed.
+            </span>
+            <button
+              type="button"
+              onClick={refetchMarket}
+              className="rounded-md border border-amber-400 px-3 py-1 text-xs font-medium text-amber-300 hover:bg-amber-500/20 transition-colors"
+            >
+              Retry now
+            </button>
+          </div>
+        )}
       </div>
 
       <CountdownTimer
@@ -232,9 +335,11 @@ export function MarketDetailClient({
 
       <OutcomeChart poolA={poolA} poolB={poolB} labelA={m.fighterA.name} labelB={m.fighterB.name} />
 
-      <MarketOddsChart marketId={marketId} historicalOdds={oddsHistory} />
+      <MarketOddsChart marketId={marketId} historicalOdds={oddsHistory} initialRange={initialOddsRange} />
 
-      <BetForm market={m} onBetPlaced={(bet) => setJustPlaced((prev) => [bet, ...prev])} />
+      <fieldset disabled={isSnapshotStale} className="min-w-0">
+        <BetForm market={m} onBetPlaced={(bet) => setJustPlaced((prev) => [bet, ...prev])} />
+      </fieldset>
 
       {/* Bet history */}
       {bets.length > 0 && (
@@ -261,24 +366,66 @@ export function MarketDetailClient({
       )}
 
       {/* Dispute section */}
-      {getResolutionStage(m) === "dispute-window" && !showDispute && (
-        <button
-          onClick={() => setShowDispute(true)}
-          className="w-full rounded-xl border border-amber-500 bg-amber-500/10 px-4 py-3 text-sm font-medium text-amber-400 hover:bg-amber-500/20 transition-colors"
-        >
-          Dispute Result
-        </button>
-      )}
+      {(() => {
+        const stage = getResolutionStage(m);
+        if (stage !== "dispute-window" && stage !== "finalized") return null;
 
-      {showDispute && (
-        <DisputeModal
-          market={m}
-          userBets={bets.filter((b) => b.bettor === address)}
-          isOpen={showDispute}
-          onDisputed={() => setShowDispute(false)}
-          onClose={() => setShowDispute(false)}
-        />
-      )}
+        const eligibility = getDisputeEligibility(m, {
+          hasWallet: Boolean(address),
+          userBetCount: userBetCount,
+        });
+        const reason = isSnapshotStale
+          ? "Market data is outdated, so dispute eligibility can't be confirmed. Retry to refresh."
+          : eligibility.message;
+        const canDispute = eligibility.eligible && !isSnapshotStale;
+
+        return (
+          <section
+            id="dispute-section"
+            aria-labelledby="dispute-section-title"
+            className="space-y-2"
+          >
+            <h2 id="dispute-section-title" className="sr-only">
+              Dispute this result
+            </h2>
+            {!showDispute && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowDispute(true)}
+                  disabled={!canDispute}
+                  aria-describedby={reason ? "dispute-eligibility-reason" : undefined}
+                  className="w-full rounded-xl border border-amber-500 bg-amber-500/10 px-4 py-3 text-sm font-medium text-amber-400 hover:bg-amber-500/20 transition-colors disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-amber-500/10"
+                >
+                  {canDispute
+                    ? "Dispute Result"
+                    : isSnapshotStale
+                      ? "Dispute unavailable until data refreshes"
+                      : "Dispute Result unavailable"}
+                </button>
+                {!canDispute && reason && (
+                  <p id="dispute-eligibility-reason" className="text-xs text-gray-400">
+                    {reason}{" "}
+                    <a href="#dispute-section" className="text-amber-400 hover:underline">
+                      Dispute section
+                    </a>
+                  </p>
+                )}
+              </>
+            )}
+
+            {showDispute && (
+              <DisputeModal
+                market={m}
+                userBets={bets.filter((b) => b.bettor === address)}
+                isOpen={showDispute}
+                onDisputed={() => setShowDispute(false)}
+                onClose={() => setShowDispute(false)}
+              />
+            )}
+          </section>
+        );
+      })()}
     </div>
   );
 }

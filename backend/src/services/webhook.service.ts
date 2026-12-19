@@ -28,9 +28,11 @@ import https from "node:https";
 import net from "node:net";
 import { Prisma } from "@prisma/client";
 import { Queue, Worker, Job, UnrecoverableError } from "bullmq";
+import { config } from "../config";
 import { db } from "../db";
 import { logger } from "../logger";
 import { webhookDeliveriesTotal } from "../metrics";
+import { trackWorker } from "../lib/worker-registry";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -71,11 +73,26 @@ export class WebhookValidationError extends Error {
   }
 }
 
+/**
+ * Sanitized reason a delivery attempt failed. Exposed to endpoint owners in
+ * place of the raw error text (#1745).
+ */
+export type WebhookFailureCategory =
+  | "url_rejected"
+  | "endpoint_paused"
+  | "timeout"
+  | "network_error"
+  | "http_error"
+  | "redirect_not_followed";
+
 /** A delivery attempt failed in a way that may succeed on retry. */
 export class WebhookDeliveryError extends Error {
-  constructor(message: string) {
+  readonly category: WebhookFailureCategory;
+
+  constructor(message: string, category: WebhookFailureCategory = "network_error") {
     super(message);
     this.name = "WebhookDeliveryError";
+    this.category = category;
   }
 }
 
@@ -222,13 +239,13 @@ export function verifyWebhookSignature(
   header: string,
   body: string,
   nowSeconds: number = Math.floor(Date.now() / 1000),
-  toleranceSeconds = 300,
+  toleranceSeconds = 300
 ): boolean {
   const parts = Object.fromEntries(
     header.split(",").map((part) => {
       const idx = part.indexOf("=");
       return [part.slice(0, idx), part.slice(idx + 1)];
-    }),
+    })
   );
   const timestamp = Number(parts.t);
   if (!Number.isInteger(timestamp) || !parts.v1) return false;
@@ -267,7 +284,7 @@ function getWebhookQueue(): Queue {
 export async function enqueueWebhookEvent(
   eventType: WebhookEventType,
   data: Record<string, unknown>,
-  dedupeKey: string = randomUUID(),
+  dedupeKey: string = randomUUID()
 ): Promise<number> {
   // A stable dedupeKey (e.g. "market.created:<id>") makes re-indexed or retried
   // producers a no-op: the (endpointId, eventId) unique index rejects repeats.
@@ -299,7 +316,7 @@ export async function enqueueWebhookEvent(
     await getWebhookQueue().add(
       WEBHOOK_DELIVERY_JOB,
       { deliveryId: delivery.id },
-      { jobId: delivery.id },
+      { jobId: delivery.id }
     );
     created += 1;
   }
@@ -313,7 +330,7 @@ export async function enqueueWebhookEvent(
 export async function dispatchWebhookEvent(
   eventType: WebhookEventType,
   data: Record<string, unknown>,
-  dedupeKey?: string,
+  dedupeKey?: string
 ): Promise<void> {
   try {
     await enqueueWebhookEvent(eventType, data, dedupeKey);
@@ -331,7 +348,7 @@ export async function dispatchWebhookEvent(
 export function postToTarget(
   target: PinnedTarget,
   body: string,
-  headers: Record<string, string>,
+  headers: Record<string, string>
 ): Promise<number> {
   const { url, address, family } = target;
   return new Promise((resolve, reject) => {
@@ -357,18 +374,34 @@ export function postToTarget(
       (res) => {
         res.resume();
         resolve(res.statusCode ?? 0);
-      },
+      }
     );
-    req.on("timeout", () => req.destroy(new WebhookDeliveryError("request timed out")));
-    req.on("error", (err) => reject(new WebhookDeliveryError(err.message)));
+    req.on("timeout", () => req.destroy(new WebhookDeliveryError("request timed out", "timeout")));
+    req.on("error", (err) =>
+      reject(
+        err instanceof WebhookDeliveryError
+          ? err
+          : new WebhookDeliveryError(err.message, "network_error")
+      )
+    );
     req.end(body);
   });
 }
 
-async function markFailed(deliveryId: string, message: string, responseStatus?: number) {
+async function markFailed(
+  deliveryId: string,
+  message: string,
+  category: WebhookFailureCategory,
+  responseStatus?: number
+) {
   await db.webhookDelivery.update({
     where: { id: deliveryId },
-    data: { status: "Failed", lastError: message, responseStatus: responseStatus ?? null },
+    data: {
+      status: "Failed",
+      lastError: message,
+      failureCategory: category,
+      responseStatus: responseStatus ?? null,
+    },
   });
 }
 
@@ -378,7 +411,7 @@ async function markFailed(deliveryId: string, message: string, responseStatus?: 
  */
 export async function deliverWebhook(
   deliveryId: string,
-  options: { isFinalAttempt: boolean },
+  options: { isFinalAttempt: boolean }
 ): Promise<void> {
   const delivery = await db.webhookDelivery.findUnique({
     where: { id: deliveryId },
@@ -390,7 +423,7 @@ export async function deliverWebhook(
   if (delivery.status === "Delivered") return;
 
   if (!delivery.endpoint.active) {
-    await markFailed(deliveryId, "endpoint is disabled");
+    await markFailed(deliveryId, "endpoint is disabled", "endpoint_paused");
     webhookDeliveriesTotal.inc({ status: "failed" });
     return;
   }
@@ -400,7 +433,7 @@ export async function deliverWebhook(
     target = await assertSafeWebhookUrl(delivery.endpoint.url);
   } catch (err) {
     const message = err instanceof Error ? err.message : "invalid webhook url";
-    await markFailed(deliveryId, message);
+    await markFailed(deliveryId, message, "url_rejected");
     webhookDeliveriesTotal.inc({ status: "failed" });
     throw new UnrecoverableError(message);
   }
@@ -410,7 +443,7 @@ export async function deliverWebhook(
 
   await db.webhookDelivery.update({
     where: { id: deliveryId },
-    data: { attempts: { increment: 1 } },
+    data: { attempts: { increment: 1 }, lastAttemptAt: new Date() },
   });
 
   let status: number;
@@ -423,13 +456,15 @@ export async function deliverWebhook(
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "delivery failed";
-    await db.webhookDelivery.update({
-      where: { id: deliveryId },
-      data: { lastError: message },
-    });
+    const category = err instanceof WebhookDeliveryError ? err.category : "network_error";
     if (options.isFinalAttempt) {
-      await markFailed(deliveryId, message);
+      await markFailed(deliveryId, message, category);
       webhookDeliveriesTotal.inc({ status: "failed" });
+    } else {
+      await db.webhookDelivery.update({
+        where: { id: deliveryId },
+        data: { lastError: message, failureCategory: category },
+      });
     }
     throw err instanceof WebhookDeliveryError ? err : new WebhookDeliveryError(message);
   }
@@ -437,7 +472,13 @@ export async function deliverWebhook(
   if (status >= 200 && status < 300) {
     await db.webhookDelivery.update({
       where: { id: deliveryId },
-      data: { status: "Delivered", responseStatus: status, lastError: null, deliveredAt: new Date() },
+      data: {
+        status: "Delivered",
+        responseStatus: status,
+        lastError: null,
+        failureCategory: null,
+        deliveredAt: new Date(),
+      },
     });
     webhookDeliveriesTotal.inc({ status: "delivered" });
     return;
@@ -445,15 +486,18 @@ export async function deliverWebhook(
 
   // Non-2xx, including 3xx: redirects are never followed.
   const message = `endpoint responded with HTTP ${status}`;
-  await db.webhookDelivery.update({
-    where: { id: deliveryId },
-    data: { responseStatus: status, lastError: message },
-  });
+  const category: WebhookFailureCategory =
+    status >= 300 && status < 400 ? "redirect_not_followed" : "http_error";
   if (options.isFinalAttempt) {
-    await markFailed(deliveryId, message, status);
+    await markFailed(deliveryId, message, category, status);
     webhookDeliveriesTotal.inc({ status: "failed" });
+  } else {
+    await db.webhookDelivery.update({
+      where: { id: deliveryId },
+      data: { responseStatus: status, lastError: message, failureCategory: category },
+    });
   }
-  throw new WebhookDeliveryError(message);
+  throw new WebhookDeliveryError(message, category);
 }
 
 /** BullMQ processor. The final attempt is detected from the job's attempt budget. */
@@ -469,13 +513,17 @@ let worker: Worker | null = null;
 
 export function startWebhookWorker(): void {
   if (worker) return;
+  // #1746: bounds in-flight deliveries across all endpoints. Retries are still
+  // scheduled by BullMQ backoff, so a bounded slot is released on each attempt.
   worker = new Worker(WEBHOOK_QUEUE, processWebhookJob, {
     connection: REDIS_CONNECTION,
-    concurrency: 5,
+    concurrency: config.WEBHOOK_DISPATCH_CONCURRENCY,
   });
   worker.on("failed", (job, err) => {
     logger.warn({ err, deliveryId: job?.data?.deliveryId }, "webhook delivery attempt failed");
   });
+  // B-163: report this worker's lifecycle to GET /ready.
+  trackWorker("webhook", worker);
 }
 
 export async function stopWebhookWorker(): Promise<void> {
@@ -507,9 +555,30 @@ const PUBLIC_ENDPOINT_FIELDS = {
   url: true,
   eventTypes: true,
   active: true,
+  pausedAt: true,
+  pauseReason: true,
   createdAt: true,
   updatedAt: true,
 } as const;
+
+/** #1748: maximum length of an operator-supplied pause reason. */
+export const WEBHOOK_PAUSE_REASON_MAX_LENGTH = 200;
+
+/** Trims and validates a pause reason. Empty or missing input yields null. */
+export function parsePauseReason(input: unknown): string | null {
+  if (input === undefined || input === null) return null;
+  if (typeof input !== "string") {
+    throw new WebhookValidationError("pauseReason must be a string");
+  }
+  const trimmed = input.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.length > WEBHOOK_PAUSE_REASON_MAX_LENGTH) {
+    throw new WebhookValidationError(
+      `pauseReason must be at most ${WEBHOOK_PAUSE_REASON_MAX_LENGTH} characters`
+    );
+  }
+  return trimmed;
+}
 
 /** Creates an endpoint. The secret is returned here only; it is not retrievable later. */
 export async function createWebhookEndpoint(url: string, eventTypes: unknown) {
@@ -532,10 +601,18 @@ export async function listWebhookEndpoints() {
 
 export async function updateWebhookEndpoint(
   id: string,
-  changes: { active?: boolean; eventTypes?: unknown; url?: string },
+  changes: { active?: boolean; eventTypes?: unknown; url?: string; pauseReason?: unknown }
 ) {
   const data: Prisma.WebhookEndpointUpdateInput = {};
-  if (changes.active !== undefined) data.active = changes.active;
+  if (changes.active !== undefined) {
+    data.active = changes.active;
+    // #1748: pause state is recorded with the time and the operator's reason.
+    // Re-enabling clears both.
+    data.pausedAt = changes.active ? null : new Date();
+    data.pauseReason = changes.active ? null : parsePauseReason(changes.pauseReason);
+  } else if (changes.pauseReason !== undefined) {
+    throw new WebhookValidationError("pauseReason can only be set together with active: false");
+  }
   if (changes.eventTypes !== undefined) data.eventTypes = parseEventTypes(changes.eventTypes);
   if (changes.url !== undefined) {
     await assertSafeWebhookUrl(changes.url);
@@ -553,6 +630,8 @@ export async function listWebhookDeliveries(endpointId: string, limit: number) {
     where: { endpointId },
     orderBy: { createdAt: "desc" },
     take: limit,
+    // #1745: raw `lastError`, the payload and the secret are never selected.
+    // Owners see the sanitized failure category instead.
     select: {
       id: true,
       eventId: true,
@@ -560,9 +639,66 @@ export async function listWebhookDeliveries(endpointId: string, limit: number) {
       status: true,
       attempts: true,
       responseStatus: true,
-      lastError: true,
+      failureCategory: true,
+      lastAttemptAt: true,
       createdAt: true,
       deliveredAt: true,
     },
   });
+}
+
+/** #1745: upper bound on rows returned by the delivery-history read. */
+export const WEBHOOK_DELIVERY_HISTORY_MAX = 200;
+
+/**
+ * #1745: delivery history for one endpoint. Scoped by endpoint id, so a
+ * delivery belonging to any other endpoint can never appear in the result.
+ * Returns null when the endpoint does not exist.
+ */
+export async function getWebhookDeliveryHistory(endpointId: string, limit: number) {
+  const endpoint = await db.webhookEndpoint.findUnique({
+    where: { id: endpointId },
+    select: { id: true },
+  });
+  if (!endpoint) return null;
+  return listWebhookDeliveries(endpointId, Math.min(limit, WEBHOOK_DELIVERY_HISTORY_MAX));
+}
+
+/** Host part only: the URL path and query can carry credentials, so they are not shown. */
+function hostOf(url: string): string | null {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * #1748: bounded administrative view of endpoint pause state. Paused endpoints
+ * are listed first. Secrets and full URLs are never included.
+ *
+ * `pendingDeliveries` counts deliveries still in the `Pending` state (queued or
+ * waiting on a retry) for each endpoint.
+ */
+export async function listWebhookPauseStatus(limit: number) {
+  const endpoints = await db.webhookEndpoint.findMany({
+    select: { id: true, url: true, active: true, pausedAt: true, pauseReason: true },
+    orderBy: [{ active: "asc" }, { pausedAt: "desc" }, { createdAt: "desc" }],
+    take: Math.min(limit, WEBHOOK_DELIVERY_HISTORY_MAX),
+  });
+  const pending = await db.webhookDelivery.groupBy({
+    by: ["endpointId"],
+    where: { status: "Pending", endpointId: { in: endpoints.map((e) => e.id) } },
+    _count: { _all: true },
+  });
+  const pendingByEndpoint = new Map(pending.map((p) => [p.endpointId, p._count._all]));
+
+  return endpoints.map((e) => ({
+    id: e.id,
+    host: hostOf(e.url),
+    paused: !e.active,
+    pausedAt: e.pausedAt,
+    pauseReason: e.pauseReason,
+    pendingDeliveries: pendingByEndpoint.get(e.id) ?? 0,
+  }));
 }

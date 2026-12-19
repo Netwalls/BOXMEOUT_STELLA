@@ -7,11 +7,18 @@ import { ok, fail } from "../response";
 
 const marketIdSchema = z.string().min(1).max(128);
 
-/** GET /api/users/:address/watchlist */
+/**
+ * GET /api/users/:address/watchlist
+ * Each entry: { marketId, createdAt, summary, snapshotUpdatedAt } (#1744 B-191).
+ * `summary` and `snapshotUpdatedAt` are null when the market data is unavailable.
+ * meta.snapshotUpdatedAt is the newest entry timestamp, or null for an empty list.
+ */
 export async function getWatchlistHandler(req: Request, res: Response): Promise<void> {
   try {
-    const rows = await watchlistService.listWatchlist(req.params.address);
-    ok(res, rows.map((row) => ({ marketId: row.marketId, createdAt: row.createdAt })));
+    const entries = await watchlistService.listWatchlist(req.params.address);
+    ok(res, entries, {
+      meta: { snapshotUpdatedAt: watchlistService.latestSnapshotUpdatedAt(entries) },
+    });
   } catch (err) {
     logger.error({ err }, "Failed to load watchlist");
     fail(res, 500, "INTERNAL_ERROR", "Internal server error");
