@@ -270,6 +270,25 @@ export const lifecycleLockSkipped = new client.Counter({
   registers: [metricsRegistry],
 });
 
+// ─── Lifecycle job queue lag (#1730) ──────────────────────────────────────────
+
+/**
+ * B-177: Time a lifecycle job waited between its scheduled eligibility time
+ * and the moment a worker picked it up, labelled by job type.
+ */
+export const lifecycleJobQueueLagSeconds = new client.Histogram({
+  name: "lifecycle_job_queue_lag_seconds",
+  help: "Time between a lifecycle job's scheduled eligibility time and its start, by job type",
+  labelNames: ["job_type"],
+  buckets: [0.1, 0.5, 1, 5, 15, 30, 60, 300],
+  registers: [metricsRegistry],
+});
+
+/** Records the queue lag (in seconds) for a lifecycle job type. */
+export function observeQueueLag(jobType: string, lagSeconds: number): void {
+  lifecycleJobQueueLagSeconds.observe({ job_type: jobType }, Math.max(0, lagSeconds));
+}
+
 // ─── Outbound webhook deliveries (#1581) ──────────────────────────────────────
 
 /** Terminal webhook outcomes: status is "delivered" or "failed". */

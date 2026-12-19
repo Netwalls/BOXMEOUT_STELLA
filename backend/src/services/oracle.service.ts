@@ -83,6 +83,48 @@ export interface ExternalFightResult {
 }
 
 /**
+ * B-179 (#1732): provenance attached to an imported fight result.
+ * All fields are optional so older rows (and non-imported results) read fine.
+ */
+export interface ResultProvenance {
+  provider?: string | null;
+  externalEventRef?: string | null;
+  retrievedAt?: Date | null;
+}
+
+/**
+ * B-179 (#1732): normalizes provenance from an external result, tolerating
+ * absent fields. Returns `undefined` for any field that is not available so
+ * Prisma leaves the column untouched/null.
+ */
+export function provenanceFromExternalResult(
+  result: ExternalFightResult | null | undefined,
+): ResultProvenance {
+  if (!result) return {};
+  return {
+    provider: result.provider ?? null,
+    externalEventRef: result.externalEventRef ?? result.matchId ?? null,
+    retrievedAt: result.retrievedAt ?? new Date(),
+  };
+}
+
+/**
+ * B-179 (#1732): reads provenance from an OracleResult row, tolerating older
+ * rows where the provenance columns are null/absent.
+ */
+export function readResultProvenance(
+  row: Partial<OracleResult> | null | undefined,
+): ResultProvenance {
+  if (!row) return {};
+  return {
+    provider: (row as { provider?: string | null }).provider ?? null,
+    externalEventRef: (row as { externalEventRef?: string | null }).externalEventRef ?? null,
+    retrievedAt: (row as { retrievedAt?: Date | null }).retrievedAt ?? null,
+  };
+}
+=======
+
+/**
  * Records a fight result from an authorized oracle or admin.
  * Persists to OracleResult table with confirmed=false.
  * Does NOT trigger on-chain resolution — confirmFightResult() does that.
@@ -497,6 +539,71 @@ export async function fetchExternalResult(
     source: BOXREC_API_URL,
     reportedAt: data.reportedAt ? new Date(data.reportedAt) : null,
   };
+}
+
+/**
+ * B-179 (#1732): imports an external fight result for a market, persisting
+ * provenance (provider identity, external event reference, retrieval time)
+ * alongside the result when available.
+ *
+ * Idempotent: keyed by `marketId` via upsert, so repeated imports update the
+ * existing row rather than creating duplicates. Provenance fields are only
+ * written when present, so older rows with null provenance remain readable.
+ */
+export async function importExternalFightResult(
+  market_id: string,
+  result: ExternalFightResult,
+  reporter: string = "external-import",
+  db: PrismaClient = prisma,
+): Promise<OracleResult> {
+  const market = await db.market.findUnique({ where: { id: market_id } });
+  if (!market) {
+    throw new Error(`Market not found: ${market_id}`);
+  }
+
+  const outcome = mapWinnerToOutcome(result.winner);
+  const provenance = provenanceFromExternalResult(result);
+
+  const provenanceData = {
+    ...(provenance.provider !== undefined ? { provider: provenance.provider } : {}),
+    ...(provenance.externalEventRef !== undefined
+      ? { externalEventRef: provenance.externalEventRef }
+      : {}),
+    ...(provenance.retrievedAt !== undefined ? { retrievedAt: provenance.retrievedAt } : {}),
+  };
+
+  const oracleResult = await db.oracleResult.upsert({
+    where: { marketId: market_id },
+    create: {
+      marketId: market_id,
+      reportedBy: reporter,
+      outcome,
+      source: result.source,
+      confirmed: false,
+      ...provenanceData,
+    },
+    update: {
+      reportedBy: reporter,
+      outcome,
+      source: result.source,
+      ...provenanceData,
+    },
+  });
+
+  logger.info(
+    {
+      marketId: market_id,
+      oracleResultId: oracleResult.id,
+      outcome,
+      source: result.source,
+      provider: provenance.provider ?? null,
+      externalEventRef: provenance.externalEventRef ?? null,
+      retrievedAt: provenance.retrievedAt ?? null,
+    },
+    "importExternalFightResult: external result imported with provenance",
+  );
+
+  return oracleResult;
 }
 
 /**
@@ -1102,6 +1209,9 @@ export async function pollExternalResultFeeds(
         method: primary.result.method,
         round: primary.result.round,
         reportedAt: primary.result.reportedAt,
+        provider: provenance.provider ?? null,
+        externalEventRef: provenance.externalEventRef ?? null,
+        retrievedAt: provenance.retrievedAt ?? null,
       },
       "pollExternalResultFeeds: candidate resolution queued — awaiting admin confirmation",
     );
