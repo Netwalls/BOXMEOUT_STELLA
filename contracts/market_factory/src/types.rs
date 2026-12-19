@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Bytes, String};
+use soroban_sdk::{contracttype, Address, Bytes, BytesN, String};
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]

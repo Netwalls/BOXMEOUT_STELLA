@@ -104,6 +104,31 @@ The environment variable names and header names are consistent across code and c
 
 ---
 
+## Recoverable errors (B-202)
+
+Every non-2xx response uses the `{ error: { code, message, details?, requestId? } }` envelope
+(`Error` schema, `backend/src/api/response.ts`). The codes below are recoverable — a client can
+retry or resubmit without human intervention — and have worked examples in
+`backend/src/api/openapi.json` under `components.examples` (`ValidationErrorExample`,
+`InvalidStateExample`, `RateLimitedExample`, `ServiceUnavailableExample`):
+
+| Code | Status | Recovery |
+| ---- | ------ | -------- |
+| `VALIDATION_ERROR` | 400 | Fix the field(s) in `error.details` and resubmit immediately. |
+| `INVALID_STATE` | 409 | The resource (e.g. a market) changed state — refetch it and stop retrying the same write. |
+| `RATE_LIMITED` | 429 | Wait `Retry-After` seconds (also in `error.details.retryAfter`), then retry the identical request. |
+| `SERVICE_UNAVAILABLE` / `RATE_LIMIT_UNAVAILABLE` | 503 | Transient outage of the API or a dependency (e.g. Redis). Retry with backoff; honor `Retry-After` if present. |
+
+Example `RATE_LIMITED` response:
+
+```json
+{ "error": { "code": "RATE_LIMITED", "message": "Too many requests", "details": { "retryAfter": 60 }, "requestId": "req_3a8d5f12c7" } }
+```
+
+with header `Retry-After: 60`.
+
+---
+
 ## Pagination
 
 Every list endpoint follows one of two rules. Pick the rule by the shape of the data:
@@ -465,6 +490,8 @@ Platform-wide totals: `totalVolume` (sum of market pools), `totalPaidOut` (sum o
 | ------ | ---- | ----------- |
 | GET | `/api/leaderboard` | Top bettors ranked by realised profit. Query: `period=7d\|30d\|all` (default `all`, invalid values return `400`), `limit?` (max 100). Returns an array of entries. |
 
+| GET | `/api/leaderboard/rank/:address` | One wallet's rank among qualifying bettors (not limited to the displayed page). Query: `period=7d\|30d\|all` (default `all`). Returns `{ data: { period, minBets, rankedBettors, entry } }`; `entry` is `null` when unranked. Per-wallet, sent with `Cache-Control: private, no-store`. |
+
 `GET /api/bets/leaderboard` is a deprecated alias that still responds, with a `Deprecation` header pointing to `/api/leaderboard`. Remove callers before it is dropped.
 
 ## Admin
@@ -512,6 +539,58 @@ Read endpoints send `Cache-Control` headers (B-123, #1559).
 Responses also carry a weak `ETag`. Send it back in `If-None-Match` and the server answers
 `304 Not Modified` when the body has not changed. The market SSE stream
 (`GET /api/markets/:id/stream`) sets its own `Cache-Control: no-cache, no-transform`.
+
+## Live market stream
+
+`GET /api/markets/:id/stream` is a Server-Sent Events stream. Every frame follows this protocol.
+
+| Frame | When | Payload |
+|---|---|---|
+| `retry: 2000` | First line of every connection | Reconnect delay used by `EventSource`. |
+| `event: snapshot` | Always the first event, on every connection and reconnect | `{ marketId, epoch, seq, reconnect, lastEventId, market }`. `market` holds `id, status, outcome, poolA, poolB, totalPool, bettingEndsAt, resolvedAt` (pool amounts as decimal strings), or `null` for an unknown id. |
+| `event: pool` / `event: status` | Each indexed update after the snapshot | The update body, with `id: <epoch>:<seq>`. |
+| `event: shutdown` | The instance is shutting down | `{ reason: "shutdown", retryMs }`. The server then closes the stream. |
+| `: heartbeat` | Every 15 s | Comment; ignore it. |
+
+### Reconciling after a reconnect
+
+- `seq` increases by one for every update to the market, per instance. It can only be compared
+  with another `seq` from the same `epoch`. A restarted or different instance has a new epoch.
+- On reconnect, `EventSource` sends `Last-Event-ID` automatically. Clients that cannot set headers
+  may pass `?lastEventId=` instead. The server echoes it back in the snapshot (`reconnect: true`).
+- **Replace local state with `snapshot.market`.** Then apply the `pool` and `status` events that
+  follow it. Skip any event whose `seq` is less than or equal to `snapshot.seq` in the same epoch.
+  Updates that arrive while the snapshot loads are queued and sent after it, in order. Some of
+  them may already show in the snapshot. They carry absolute values, so applying them again is safe.
+- On an open connection, events arrive in `seq` order. A gap in `seq` means updates were
+  dropped, for example because the client fell too far behind. Reconnect to get a fresh snapshot.
+- After `shutdown`, or after any disconnect, reconnect. `EventSource` does this on its own after
+  `retry` ms.
+
+### Metrics
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `sse_connections` | none | Open streams on this instance. It is `0` once shutdown has closed them. |
+| `market_events_published_total` | `type` | Updates published on the local bus. |
+| `market_events_dropped_total` | `reason` = `subscriber_disconnected` \| `publish_failed` \| `local_limit` | Updates that did not reach a subscriber. |
+
+Labels never include wallet addresses or market ids.
+
+## Graceful shutdown
+
+On `SIGTERM` or `SIGINT` the API does the following, in this order:
+
+1. It marks itself unready. `GET /ready` answers `503 { status: "shutting_down" }`.
+2. It sends `shutdown` to every live market stream and closes them.
+3. It stops accepting connections. Requests that still arrive on kept-alive sockets get
+   `503 SHUTTING_DOWN` with `Connection: close`. In-flight requests get up to
+   `SHUTDOWN_DRAIN_TIMEOUT_MS` (default `5000`, capped at 80% of the total) to finish. Sockets
+   still busy at that point are destroyed. `http_in_flight_requests` tracks the in-flight count.
+4. It stops the background workers, then closes Prisma and Redis.
+
+The process exits with code 1 if the whole sequence takes longer than `SHUTDOWN_TIMEOUT_MS`
+(default `10000`). Set the orchestrator's termination grace period above that value.
 
 ## Keeping the spec in sync
 
