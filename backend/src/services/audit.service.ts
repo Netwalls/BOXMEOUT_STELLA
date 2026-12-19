@@ -74,7 +74,14 @@ export function buildAuditDiff(before: unknown, after: unknown) {
 }
 
 /**
- * Get audit logs with pagination and filtering
+ * Get audit logs with pagination and filtering.
+ *
+ * When startDate and/or endDate are given, the date window is inclusive on
+ * both ends: `startDate <= timestamp <= endDate`. A record whose timestamp
+ * exactly equals startDate or endDate is included. Callers are expected to
+ * reject startDate > endDate before calling this (see
+ * getAuditLogsHandler), but this function still returns an empty, valid
+ * page (not an error) for any range that matches no rows.
  */
 export async function getAuditLogs(query: AuditLogQuery) {
   const page = Math.max(1, query.page || 1);

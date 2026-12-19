@@ -167,6 +167,29 @@ with claimed payouts and one disputed market. It is idempotent, so running it
 twice is safe. It refuses to run when `NODE_ENV=production`. It is an optional
 step after migrations.
 
+### Dataset-size profiles (B-196)
+
+Staging and load-test environments often need more volume than the default
+dataset. Three named profiles control how many extra synthetic `Open` markets
+(and their bets) are added on top of the fixed baseline above:
+
+```bash
+npm run db:seed:small    # baseline only (same as `npm run db:seed`)
+npm run db:seed:medium   # +25 synthetic markets
+npm run db:seed:large    # +250 synthetic markets
+```
+
+Equivalently: `ts-node prisma/seed.ts --profile=large` or
+`SEED_PROFILE=large npm run db:seed`.
+
+All profiles are deterministic: synthetic rows (ids, addresses, amounts,
+timestamps) are generated from a fixed-seed PRNG, so the same profile produces
+byte-identical data on every run, on every machine. Every row is written with
+an upsert, so rerunning a profile — including against the same database it
+was already applied to — never creates duplicates. Safe to point at a
+disposable database (e.g. a fresh container or a staging DB you can drop and
+recreate); it still refuses to run when `NODE_ENV=production`.
+
 ## 6 — Start the server
 
 ```bash

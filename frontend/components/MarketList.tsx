@@ -15,6 +15,10 @@ export interface MarketListProps {
   isLoadingMore?: boolean;
   /** Called when the bottom sentinel enters the viewport */
   onLoadMore?: () => void;
+  /** True when only watchlisted markets are shown (F-201) */
+  watchlistActive?: boolean;
+  /** Clears the watchlist filter, keeping any other active filter */
+  onClearWatchlist?: () => void;
 }
 
 const EMPTY_STATE_MESSAGES: Record<MarketStatus, string> = {
@@ -40,6 +44,8 @@ export function MarketList({
   hasMore = false,
   isLoadingMore = false,
   onLoadMore,
+  watchlistActive = false,
+  onClearWatchlist,
 }: MarketListProps): JSX.Element {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
@@ -71,6 +77,31 @@ export function MarketList({
   // Apply filter client-side when provided
   const filtered = filter ? markets.filter((m) => m.status === filter) : markets;
 
+  // Empty watchlist — explain why and offer a way back to the full list (F-201)
+  if (filtered.length === 0 && watchlistActive) {
+    return (
+      <div className="text-center py-16 text-gray-500" data-testid="watchlist-empty">
+        <p className="text-4xl mb-3" aria-hidden="true">★</p>
+        <p className="text-lg font-medium text-gray-300 mb-1">No watched markets to show.</p>
+        <p className="mb-6 text-sm">
+          {filter
+            ? `None of the markets you follow match the ${filter.toLowerCase()} filter. `
+            : "You are not following any markets yet. "}
+          Follow a market with its star to keep it here.
+        </p>
+        {onClearWatchlist && (
+          <button
+            type="button"
+            onClick={onClearWatchlist}
+            className="inline-flex items-center px-4 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-black text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          >
+            Browse all markets
+          </button>
+        )}
+      </div>
+    );
+  }
+
   // Empty state — message and icon vary by active filter
   if (filtered.length === 0) {
     const icon = filter ? EMPTY_STATE_ICONS[filter] : "🥊";
@@ -96,7 +127,13 @@ export function MarketList({
     <div>
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {filtered.map((m) => (
-          <MarketCard key={m.id} market={m} showOdds={m.status === "Open"} />
+          <MarketCard
+            key={m.id}
+            market={m}
+            showOdds={m.status === "Open"}
+            isWatched={watchlist?.includes(m.id)}
+            onToggleWatch={onToggleWatch}
+          />
         ))}
       </div>
 
