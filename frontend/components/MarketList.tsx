@@ -140,8 +140,35 @@ export function MarketList({
     );
   }
 
+  const compared = compareIds
+    .map((id) => filtered.find((m) => m.id === id))
+    .filter((m): m is Market => m !== undefined);
+  const limitReached = compared.length >= MAX_COMPARE;
+
   return (
-    <div>
+    <div ref={rootRef}>
+      {compared.length > 0 && (
+        <MarketComparison
+          markets={compared}
+          onRemove={toggleCompare}
+          onClear={() => setCompareIds([])}
+        />
+      )}
+
+      {/* Announces selection changes once, rather than per card */}
+      <p role="status" aria-live="polite" className="sr-only" data-testid="compare-status">
+        {limitReached
+          ? `${MAX_COMPARE} of ${MAX_COMPARE} markets selected for comparison. Remove one to choose another.`
+          : compared.length > 0
+          ? `${compared.length} of ${MAX_COMPARE} markets selected for comparison.`
+          : ""}
+      </p>
+      {limitReached && (
+        <p className="mb-3 text-xs text-gray-400" aria-hidden="true">
+          Comparison limit reached ({MAX_COMPARE} of {MAX_COMPARE}). Remove a market to pick another.
+        </p>
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {filtered.map((m) => (
           <MarketCard

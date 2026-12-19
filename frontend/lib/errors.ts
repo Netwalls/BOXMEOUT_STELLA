@@ -14,6 +14,21 @@ export function isUserRejectedError(error: unknown): error is UserRejectedError 
   return error instanceof UserRejectedError;
 }
 
+const WALLET_REJECTION_RE =
+  /user (declined|rejected|denied|cancel+ed)|rejected by user|denied by user|request rejected/i;
+
+/**
+ * True when `error` means the user declined a wallet prompt, as opposed to a
+ * genuine failure. Matches by name as well as class, because wallet kits and
+ * `useWallet` each define their own `UserRejectedError`, and falls back to the
+ * decline messages wallets are known to use.
+ */
+export function isWalletRejection(error: unknown): boolean {
+  if (error instanceof UserRejectedError) return true;
+  if (!(error instanceof Error)) return false;
+  return error.name === "UserRejectedError" || WALLET_REJECTION_RE.test(error.message);
+}
+
 /**
  * F-52: Map contract error codes to user-facing messages.
  *
