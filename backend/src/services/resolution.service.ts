@@ -19,6 +19,10 @@
  *     exponential backoff. An idempotency key per market prevents double
  *     submission, and failed jobs can be inspected and retried via the admin
  *     endpoint exposed by the resolution router.
+ *
+ * Resolution job lifecycle history (B-175 / #1728)
+ *   — every queued / submitted / failed / retried transition is appended to
+ *     ResolutionJobEvent and exposed read-only through the admin router.
  */
 
 import {
@@ -29,7 +33,7 @@ import {
   Keypair,
   BASE_FEE,
 } from "@stellar/stellar-sdk";
-import { MarketStatus } from "@prisma/client";
+import { MarketStatus, ResolutionJobState } from "@prisma/client";
 import { Queue, Worker, Job } from "bullmq";
 import type { Counter } from "prom-client";
 import { randomUUID } from "crypto";
@@ -50,13 +54,11 @@ import { getRpcServer } from "../lib/soroban";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
-const NETWORK =
-  process.env.STELLAR_NETWORK === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
+const NETWORK = process.env.STELLAR_NETWORK === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
 const ADMIN_SECRET = process.env.ADMIN_SECRET_KEY!;
 
 /** Dispute window in milliseconds (default 24 h). */
-const DISPUTE_WINDOW_MS =
-  parseInt(process.env.DISPUTE_WINDOW_MS ?? "86400000", 10);
+const DISPUTE_WINDOW_MS = parseInt(process.env.DISPUTE_WINDOW_MS ?? "86400000", 10);
 
 const MAX_RETRIES = 3;
 /** Hard cap on fee regardless of backoff (in stroops). */
@@ -153,6 +155,15 @@ oracleSubmissionWorker.on("failed", (job, err) => {
     { err, marketId: job?.data?.marketId, attempts: job?.attemptsMade },
     "oracle result submission failed"
   );
+  const marketId = job?.data?.marketId;
+  if (marketId) {
+    void recordResolutionJobEvent(
+      marketId,
+      ResolutionJobState.Failed,
+      job?.attemptsMade ?? 0,
+      failureReasonCode(err)
+    );
+  }
 });
 
 /**
@@ -179,7 +190,110 @@ export async function retryFailedOracleSubmission(jobId: string): Promise<void> 
     throw new Error(`oracle submission job ${jobId} not found`);
   }
   await job.retry();
+  if (job.data?.marketId) {
+    await recordResolutionJobEvent(job.data.marketId, ResolutionJobState.Retried, job.attemptsMade);
+  }
   logger.info({ jobId }, "oracle result submission retried");
+}
+
+// ─── Lifecycle history (B-175 / #1728) ────────────────────────────────────────
+
+export const MAX_LIFECYCLE_PAGE = 100;
+export const DEFAULT_LIFECYCLE_PAGE = 20;
+
+/**
+ * Maps a submission error onto a short code. Raw messages can carry RPC
+ * URLs, provider payloads or account details, so they are never stored.
+ */
+export function failureReasonCode(err: unknown): string {
+  const message = err instanceof Error ? err.message.toLowerCase() : "";
+  if (message.includes("timed out") || message.includes("timeout")) return "timeout";
+  if (message.includes("oracle result missing")) return "oracle_result_missing";
+  if (message.includes("simulat") || message.includes("prepare")) return "simulation_failed";
+  if (message.includes("fee")) return "fee_error";
+  return "submission_error";
+}
+
+/**
+ * Appends one lifecycle transition. Best-effort: a history write must never
+ * fail or retry the submission job itself.
+ */
+export async function recordResolutionJobEvent(
+  marketId: string,
+  state: ResolutionJobState,
+  attempt: number,
+  reason?: string
+): Promise<void> {
+  try {
+    await db.resolutionJobEvent.create({
+      data: { marketId, state, attempt, reason: reason ?? null },
+    });
+  } catch (err) {
+    logger.warn({ err, marketId, state }, "failed to record resolution job event");
+  }
+}
+
+export interface ResolutionLifecycleEntry {
+  id: number;
+  state: ResolutionJobState;
+  attempt: number;
+  reason: string | null;
+  occurredAt: Date;
+}
+
+export interface ResolutionLifecyclePage {
+  items: ResolutionLifecycleEntry[];
+  nextCursor: string | null;
+}
+
+function encodeLifecycleCursor(id: number): string {
+  return Buffer.from(String(id), "utf8").toString("base64url");
+}
+
+function decodeLifecycleCursor(cursor: string): number {
+  const id = Number(Buffer.from(cursor, "base64url").toString("utf8"));
+  if (!Number.isSafeInteger(id) || id < 0) {
+    throw Object.assign(new Error("Invalid cursor"), { code: "INVALID_CURSOR" });
+  }
+  return id;
+}
+
+/**
+ * Read-only, oldest-first lifecycle history for one market's resolution job.
+ * Ordered by the autoincrement id, which is strictly increasing, so the
+ * cursor is stable even when transitions share a timestamp.
+ *
+ * @throws code NOT_FOUND for an unknown market, INVALID_CURSOR for a bad cursor.
+ */
+export async function getResolutionLifecycle(
+  marketId: string,
+  options: { cursor?: string; limit?: number } = {}
+): Promise<ResolutionLifecyclePage> {
+  const limit = Math.min(
+    Math.max(1, Math.floor(options.limit ?? DEFAULT_LIFECYCLE_PAGE)),
+    MAX_LIFECYCLE_PAGE
+  );
+  const afterId = options.cursor ? decodeLifecycleCursor(options.cursor) : undefined;
+
+  const market = await db.market.findUnique({ where: { id: marketId }, select: { id: true } });
+  if (!market) {
+    throw Object.assign(new Error(`Market not found: ${marketId}`), { code: "NOT_FOUND" });
+  }
+
+  const rows = await db.resolutionJobEvent.findMany({
+    where: { marketId, ...(afterId !== undefined ? { id: { gt: afterId } } : {}) },
+    orderBy: { id: "asc" },
+    take: limit + 1,
+    // Explicit allow-list: only these columns ever leave the service.
+    select: { id: true, state: true, attempt: true, reason: true, occurredAt: true },
+  });
+
+  const hasMore = rows.length > limit;
+  const items = hasMore ? rows.slice(0, limit) : rows;
+  return {
+    items,
+    nextCursor: hasMore ? encodeLifecycleCursor(items[items.length - 1].id) : null,
+  };
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -196,14 +310,11 @@ async function lockMarketOnChain(
   const account = await withTimeout(
     server.getAccount(keypair.publicKey()),
     config.RPC_TIMEOUT_MS,
-    "rpc getAccount",
+    "rpc getAccount"
   );
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    const fee = Math.min(
-      Number(BASE_FEE) * Math.pow(2, attempt),
-      MAX_FEE
-    ).toString();
+    const fee = Math.min(Number(BASE_FEE) * Math.pow(2, attempt), MAX_FEE).toString();
 
     try {
       const contract = new Contract(market.contractAddress);
@@ -218,19 +329,16 @@ async function lockMarketOnChain(
       const prepared = await withTimeout(
         server.prepareTransaction(tx),
         config.RPC_TIMEOUT_MS,
-        "rpc prepareTransaction",
+        "rpc prepareTransaction"
       );
       prepared.sign(keypair);
       const result = await withTimeout(
         server.sendTransaction(prepared),
         config.RPC_TIMEOUT_MS,
-        "rpc sendTransaction",
+        "rpc sendTransaction"
       );
 
-      logger.info(
-        { marketId: market.id, txHash: result.hash },
-        "market locked on-chain"
-      );
+      logger.info({ marketId: market.id, txHash: result.hash }, "market locked on-chain");
       return;
     } catch (err) {
       if (attempt === MAX_RETRIES) throw err;
@@ -255,7 +363,7 @@ async function finalizeMarketOnChain(
   const account = await withTimeout(
     server.getAccount(keypair.publicKey()),
     config.RPC_TIMEOUT_MS,
-    "rpc getAccount",
+    "rpc getAccount"
   );
 
   const contract = new Contract(market.contractAddress);
@@ -270,13 +378,13 @@ async function finalizeMarketOnChain(
   const prepared = await withTimeout(
     server.prepareTransaction(tx),
     config.RPC_TIMEOUT_MS,
-    "rpc prepareTransaction",
+    "rpc prepareTransaction"
   );
   prepared.sign(keypair);
   const result = await withTimeout(
     server.sendTransaction(prepared),
     config.RPC_TIMEOUT_MS,
-    "rpc sendTransaction",
+    "rpc sendTransaction"
   );
 
   logger.info(
@@ -335,7 +443,10 @@ async function enforceMarketLocks(): Promise<void> {
 
   const failed = results.filter((r) => r.status === "rejected").length;
   if (failed > 0) {
-    logger.warn({ failed, total: markets.length }, "enforceMarketLocks: some markets failed to lock");
+    logger.warn(
+      { failed, total: markets.length },
+      "enforceMarketLocks: some markets failed to lock"
+    );
   }
 }
 
@@ -402,7 +513,7 @@ async function autoFinalizeExpiredWindows(): Promise<void> {
         await dispatchWebhookEvent(
           "market.resolved",
           { marketId: market.id, outcome: market.oracleResult.outcome },
-          `market.resolved:${market.id}`,
+          `market.resolved:${market.id}`
         );
 
         logger.info(
@@ -424,10 +535,7 @@ export const LOCK_JOB_NAME = "enforce-market-locks";
 export const FINALIZE_JOB_NAME = "auto-finalize-expired-windows";
 
 /** How often each lifecycle job runs. Defaults to one minute. */
-export const LIFECYCLE_INTERVAL_MS = parseInt(
-  process.env.LIFECYCLE_JOB_INTERVAL_MS ?? "60000",
-  10
-);
+export const LIFECYCLE_INTERVAL_MS = parseInt(process.env.LIFECYCLE_JOB_INTERVAL_MS ?? "60000", 10);
 
 /**
  * TTL of the cross-replica single-flight lock. Longer than any single run so
@@ -481,10 +589,7 @@ let lifecycleWorker: Worker | null = null;
  * - Crash: if the holder dies, no renewals arrive and the TTL expires on its
  *   own, so another replica can take over.
  */
-export async function runSingleFlight(
-  name: string,
-  fn: () => Promise<void>
-): Promise<boolean> {
+export async function runSingleFlight(name: string, fn: () => Promise<void>): Promise<boolean> {
   const key = `lifecycle-lock:${name}`;
   const token = randomUUID();
 
@@ -494,16 +599,19 @@ export async function runSingleFlight(
     return false;
   }
 
-  const renewal = setInterval(() => {
-    redis
-      .eval(RENEW_LOCK_SCRIPT, 1, key, token, String(SINGLE_FLIGHT_TTL_MS))
-      .then((renewed) => {
-        if (Number(renewed) !== 1) {
-          logger.warn({ job: name }, "lifecycle lock was lost before the run finished");
-        }
-      })
-      .catch((err) => logger.warn({ err, job: name }, "failed to renew lifecycle lock"));
-  }, Math.floor(SINGLE_FLIGHT_TTL_MS / LOCK_RENEW_DIVISOR));
+  const renewal = setInterval(
+    () => {
+      redis
+        .eval(RENEW_LOCK_SCRIPT, 1, key, token, String(SINGLE_FLIGHT_TTL_MS))
+        .then((renewed) => {
+          if (Number(renewed) !== 1) {
+            logger.warn({ job: name }, "lifecycle lock was lost before the run finished");
+          }
+        })
+        .catch((err) => logger.warn({ err, job: name }, "failed to renew lifecycle lock"));
+    },
+    Math.floor(SINGLE_FLIGHT_TTL_MS / LOCK_RENEW_DIVISOR)
+  );
   renewal.unref();
 
   try {

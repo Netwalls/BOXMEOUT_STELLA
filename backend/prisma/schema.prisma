@@ -94,6 +94,7 @@ model Market {
   watchedBy       WatchedMarket[]
   oracleResult    OracleResult?
   oracleReports   OracleReport[]
+  resolutionJobEvents ResolutionJobEvent[]
   /// @db.Unsupported("tsvector")
   tsVector        Unsupported("tsvector")?
 
@@ -318,4 +319,26 @@ model WebhookDelivery {
 
   @@unique([endpointId, eventId])
   @@index([status])
+}
+
+/// B-175 (#1728): state transitions of the resolve_market submission job.
+enum ResolutionJobState {
+  Queued
+  Submitted
+  Failed
+  Retried
+}
+
+/// B-175 (#1728): append-only lifecycle history for a market's resolution job.
+/// `reason` holds a short sanitised code only, never raw provider/RPC errors.
+model ResolutionJobEvent {
+  id         Int                @id @default(autoincrement())
+  marketId   String
+  market     Market             @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  state      ResolutionJobState
+  attempt    Int                @default(0)
+  reason     String?
+  occurredAt DateTime           @default(now())
+
+  @@index([marketId, id])
 }
