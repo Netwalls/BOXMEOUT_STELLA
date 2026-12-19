@@ -53,6 +53,7 @@ export interface MarketDetailClientProps {
   initialMarket: Market;
   initialBets: Bet[];
   initialOddsHistory: import("@/lib/api").OddsSnapshot[];
+  initialOddsRange?: import("@/lib/oddsRange").OddsRange;
 }
 
 export function MarketDetailClient({
@@ -60,6 +61,7 @@ export function MarketDetailClient({
   initialMarket,
   initialBets,
   initialOddsHistory,
+  initialOddsRange,
 }: MarketDetailClientProps): JSX.Element {
   const { address } = useWallet();
   const { market } = useMarket(marketId);
@@ -232,7 +234,7 @@ export function MarketDetailClient({
 
       <OutcomeChart poolA={poolA} poolB={poolB} labelA={m.fighterA.name} labelB={m.fighterB.name} />
 
-      <MarketOddsChart marketId={marketId} historicalOdds={oddsHistory} />
+      <MarketOddsChart marketId={marketId} historicalOdds={oddsHistory} initialRange={initialOddsRange} />
 
       <BetForm market={m} onBetPlaced={(bet) => setJustPlaced((prev) => [bet, ...prev])} />
 
