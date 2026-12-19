@@ -103,6 +103,23 @@ export const indexerEventProcessSeconds = new client.Histogram({
   registers: [metricsRegistry],
 });
 
+// ─── Indexer per-event-type outcome counter (B-169 / #1722) ──────────────────
+
+/**
+ * B-169: Events by bounded canonical type and outcome.
+ *   type    — canonical event name (e.g. "BetPlaced") or "unknown"; never raw
+ *             on-chain input, so cardinality stays bounded.
+ *   outcome — processed | skipped | quarantined | malformed
+ * Incremented only after the ledger transaction commits, so a rolled-back
+ * ledger never shows up as processed.
+ */
+export const indexerEventsTotal = new client.Counter({
+  name: "indexer_events_total",
+  help: "Indexed events by canonical event type and processing outcome",
+  labelNames: ["type", "outcome"] as const,
+  registers: [metricsRegistry],
+});
+
 // ─── Soroban RPC request latency ──────────────────────────────────────────────
 
 /**
