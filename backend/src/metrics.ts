@@ -165,6 +165,40 @@ export const dbQueryDuration = new client.Histogram({
   registers: [metricsRegistry],
 });
 
+// ─── Database connection pool saturation (B-198 #1751) ───────────────────────
+//
+// These report pool *demand* (how many connections are open/busy/queued), not
+// query content: only counts are read from Prisma's metrics API, never query
+// text or bound parameters, so there is no risk of leaking sensitive query
+// data the way the raw "query" event (see db.ts) could if logged verbatim.
+
+/** Open pool connections, split by state. "state" is "busy" or "idle". */
+export const dbPoolConnections = new client.Gauge({
+  name: "db_pool_connections",
+  help: "Prisma connection pool size by state (busy|idle)",
+  labelNames: ["state"],
+  registers: [metricsRegistry],
+});
+
+/** Queries currently waiting for a free pool connection. */
+export const dbPoolQueriesWaiting = new client.Gauge({
+  name: "db_pool_queries_waiting",
+  help: "Queries queued waiting for a pool connection to free up",
+  registers: [metricsRegistry],
+});
+
+/**
+ * Set to 1 whenever the driver did not report one or more of the above pool
+ * metrics on the last sample (e.g. Prisma's metrics preview feature is
+ * unavailable), so saturation dashboards can distinguish "pool is healthy"
+ * from "pool visibility is broken". Set to 0 on a fully successful sample.
+ */
+export const dbPoolMetricsUnavailable = new client.Gauge({
+  name: "db_pool_metrics_unavailable",
+  help: "1 if the last pool metrics sample was partial or failed, else 0",
+  registers: [metricsRegistry],
+});
+
 // ─── Job outcome counters ─────────────────────────────────────────────────────
 
 export const lockJobSuccess = new client.Counter({

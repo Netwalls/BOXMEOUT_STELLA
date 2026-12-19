@@ -80,4 +80,8 @@ pub enum ContractError {
     // ── Reentrancy ─────────────────────────────────────────
     /// A claim or refund transfer is already in progress
     ReentrancyGuard = 60,
+
+    // ── Batch Reads ────────────────────────────────────────
+    /// Requested batch exceeds the maximum accepted page size (C-170)
+    BatchTooLarge = 70,
 }

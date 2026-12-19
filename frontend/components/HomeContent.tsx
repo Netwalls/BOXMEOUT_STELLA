@@ -1,15 +1,14 @@
 "use client";
 
-import { useCallback, useMemo, useState, Suspense } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useMarkets } from "@/hooks/useMarkets";
 import { MarketFilterBar, STATUS_TABS, StatusTab, SortOption } from "@/components/MarketFilterBar";
 import { MarketList } from "@/components/MarketList";
 import { MarketStatus } from "@/lib/api";
-import { useWallet } from "@/hooks/useWallet";
 import { useWatchlist } from "@/hooks/useWatchlist";
-import { NETWORK } from "@/lib/stellar";
+import { STELLAR_NETWORK } from "@/lib/config";
 
 function parseStatusTab(value: string | null): StatusTab {
   if (STATUS_TABS.includes(value as StatusTab)) return value as StatusTab;
@@ -26,7 +25,11 @@ function HomeInner(): JSX.Element {
 
   const statusTab = parseStatusTab(searchParams.get("status"));
   const weightClass = searchParams.get("weightClass") ?? "";
+  const watchlistOnly = searchParams.get("watchlist") === "1";
   const [sort, setSort] = useState<SortOption>("newest");
+  const { watchlist } = useWatchlist(STELLAR_NETWORK);
+  const resultsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const [focusResults, setFocusResults] = useState(false);
 
   // Build API filters — only pass status when it's not "All"
   const filters = useMemo(
@@ -39,9 +42,11 @@ function HomeInner(): JSX.Element {
 
   const { markets, isLoading, error } = useMarkets(filters);
 
-  // Watchlist is scoped per network + wallet and stays in sync across tabs and views.
-  const { address } = useWallet();
-  const { watchlist, toggle: toggleWatch } = useWatchlist(NETWORK, address);
+  // Watchlist filter is applied client-side on top of the server filters.
+  const visibleMarkets = useMemo(
+    () => (watchlistOnly ? markets.filter((m) => watchlist.includes(m.id)) : markets),
+    [markets, watchlist, watchlistOnly]
+  );
 
   // Build weight-class options from loaded markets
   const weightClasses = useMemo(() => {
@@ -55,15 +60,30 @@ function HomeInner(): JSX.Element {
 
   // Update URL params without full page reload
   const updateURL = useCallback(
-    (nextStatus: StatusTab, nextWeightClass: string) => {
+    (nextStatus: StatusTab, nextWeightClass: string, nextWatchlistOnly: boolean = watchlistOnly) => {
       const params = new URLSearchParams();
       if (nextStatus !== "All") params.set("status", nextStatus);
       if (nextWeightClass) params.set("weightClass", nextWeightClass);
+      if (nextWatchlistOnly) params.set("watchlist", "1");
       const qs = params.toString();
       router.push(qs ? `/?${qs}` : "/", { scroll: false });
     },
-    [router]
+    [router, watchlistOnly]
   );
+
+  // F-201: leave the watchlist view but keep every other active filter, then
+  // move focus to the results heading once the full list has rendered.
+  const clearWatchlistFilter = useCallback(() => {
+    updateURL(statusTab, weightClass, false);
+    setFocusResults(true);
+  }, [updateURL, statusTab, weightClass]);
+
+  useEffect(() => {
+    if (focusResults && !watchlistOnly) {
+      resultsHeadingRef.current?.focus();
+      setFocusResults(false);
+    }
+  }, [focusResults, watchlistOnly]);
 
   return (
     <>
@@ -105,6 +125,28 @@ function HomeInner(): JSX.Element {
         onWeightClassChange={(wc) => updateURL(statusTab, wc)}
       />
 
+      {/* Watchlist toggle */}
+      <div className="mb-4 flex items-center justify-between gap-3">
+        <h2
+          ref={resultsHeadingRef}
+          tabIndex={-1}
+          id="market-results-heading"
+          className="text-lg font-semibold text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
+        >
+          {watchlistOnly ? "Watchlist markets" : "Markets"}
+        </h2>
+        <button
+          type="button"
+          aria-pressed={watchlistOnly}
+          onClick={() => updateURL(statusTab, weightClass, !watchlistOnly)}
+          className={`px-3 py-1.5 rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+            watchlistOnly ? "bg-amber-500 text-black" : "bg-gray-800 text-gray-300 hover:text-white"
+          }`}
+        >
+          ★ Watchlist only
+        </button>
+      </div>
+
       {/* Error state */}
       {error && (
         <div
@@ -116,13 +158,15 @@ function HomeInner(): JSX.Element {
       )}
 
       {/* Market grid — passes the filter so MarketList can show the right empty message */}
-      <MarketList
-        markets={markets}
-        isLoading={isLoading}
-        filter={statusTab !== "All" ? (statusTab as MarketStatus) : undefined}
-        watchlist={watchlist}
-        onToggleWatch={toggleWatch}
-      />
+      <section aria-labelledby="market-results-heading">
+        <MarketList
+          markets={visibleMarkets}
+          isLoading={isLoading}
+          filter={statusTab !== "All" ? (statusTab as MarketStatus) : undefined}
+          watchlistActive={watchlistOnly}
+          onClearWatchlist={clearWatchlistFilter}
+        />
+      </section>
     </>
   );
 }
