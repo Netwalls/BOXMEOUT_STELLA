@@ -5,6 +5,7 @@ import { BetAmountInput } from "./BetAmountInput";
 import { TransactionStatusModal, type TxStatus } from "./TransactionStatusModal";
 import { usePlaceBet } from "@/hooks/usePlaceBet";
 import { useWallet } from "@/hooks/useWallet";
+import { usePayoutEstimate } from "@/hooks/usePayoutEstimate";
 
 const MIN_AMOUNT_XLM = 1;
 const MAX_AMOUNT_XLM = 10000;
@@ -41,6 +42,19 @@ function simulateBet(amountXlm: number): FeeEstimate {
   return { networkFeeXlm, protocolFeeXlm, payoutXlm };
 }
 
+/**
+ * Formats a past timestamp as a human-readable relative age, e.g. "5s ago",
+ * "2m ago". Used to surface when the last payout quote was retrieved.
+ */
+function formatRelativeAge(isoTimestamp: string): string {
+  const ageMs = Date.now() - new Date(isoTimestamp).getTime();
+  const ageSec = Math.floor(ageMs / 1000);
+  if (ageSec < 60) return `${ageSec}s ago`;
+  const ageMin = Math.floor(ageSec / 60);
+  if (ageMin < 60) return `${ageMin}m ago`;
+  return `${Math.floor(ageMin / 60)}h ago`;
+}
+
 /** Amount input + side toggle wired to usePlaceBet, with modal transaction feedback. */
 export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
   const headingId = useId();
@@ -50,24 +64,42 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
   const [txStatus, setTxStatus] = useState<TxStatus | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
   const [txError, setTxError] = useState<string | null>(null);
-  const [estimate, setEstimate] = useState<FeeEstimate | null>(null);
+  const [feeEstimate, setFeeEstimate] = useState<FeeEstimate | null>(null);
   const [isEstimating, setIsEstimating] = useState(false);
   const [reviewAddress, setReviewAddress] = useState<string | null>(null);
 
   const { placeBet, isLoading } = usePlaceBet(market.id, market.contractAddress);
   const { address } = useWallet();
 
+  const isLocked = market.status !== "Open";
+  const numericAmount = parseFloat(amount);
+  const isAmountValid =
+    amount.trim() !== "" &&
+    !isNaN(numericAmount) &&
+    numericAmount > 0 &&
+    numericAmount >= MIN_AMOUNT_XLM &&
+    numericAmount <= MAX_AMOUNT_XLM;
+
+  // Payout quote from the API — with staleness tracking and manual refresh
+  const stroops: bigint | null = isAmountValid
+    ? BigInt(Math.round(numericAmount * 1e7))
+    : null;
+
+  const {
+    estimate: payoutEstimate,
+    isLoading: isQuoteLoading,
+    quotedAt,
+    isStale: isQuoteStale,
+    error: quoteError,
+    refresh: refreshQuote,
+  } = usePayoutEstimate(market.id, isAmountValid ? side : null, stroops);
+
   // The review is bound to the account that was connected when it was opened.
   // If the wallet changes before signing, the review becomes stale and must be
   // re-confirmed under the new account.
   const isReviewStale = reviewAddress !== null && reviewAddress !== address;
   const displayAddress = reviewAddress ?? address;
-======>>> REPLACE
 
-<<<<<<< SEARCH
-  const allDisabled = isLocked || isLoading;
-  const canSubmit = !allDisabled && !!side && isAmountValid;
-=======
   const allDisabled = isLocked || isLoading;
   const canSubmit = !allDisabled && !!side && isAmountValid && !isReviewStale;
 
@@ -81,29 +113,17 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
     setReviewAddress(address);
   }, [isAmountValid, side, address]);
 
-  const isLocked = market.status !== "Open";
-  const numericAmount = parseFloat(amount);
-  const isAmountValid =
-    amount.trim() !== "" &&
-    !isNaN(numericAmount) &&
-    numericAmount > 0 &&
-    numericAmount >= MIN_AMOUNT_XLM &&
-    numericAmount <= MAX_AMOUNT_XLM;
-
-  const allDisabled = isLocked || isLoading;
-  const canSubmit = !allDisabled && !!side && isAmountValid;
-
   // Refresh the fee/resource estimate when the amount changes, debounced.
   useEffect(() => {
     if (!isAmountValid) {
-      setEstimate(null);
+      setFeeEstimate(null);
       setIsEstimating(false);
       return;
     }
 
     setIsEstimating(true);
     const timer = setTimeout(() => {
-      setEstimate(simulateBet(numericAmount));
+      setFeeEstimate(simulateBet(numericAmount));
       setIsEstimating(false);
     }, ESTIMATE_DEBOUNCE_MS);
 
@@ -112,24 +132,24 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
 
   const formatted = useMemo(
     () => ({
-      networkFee: estimate ? estimate.networkFeeXlm.toFixed(7) : null,
-      protocolFee: estimate ? estimate.protocolFeeXlm.toFixed(7) : null,
-      payout: estimate ? estimate.payoutXlm.toFixed(7) : null,
+      networkFee: feeEstimate ? feeEstimate.networkFeeXlm.toFixed(7) : null,
+      protocolFee: feeEstimate ? feeEstimate.protocolFeeXlm.toFixed(7) : null,
+      payout: feeEstimate ? feeEstimate.payoutXlm.toFixed(7) : null,
     }),
-    [estimate]
+    [feeEstimate]
   );
 
   async function handleSubmit() {
     if (!canSubmit || !side) return;
 
-    const stroops = BigInt(Math.round(numericAmount * 1e7));
-    setTxStatus("pending");
+    const submitStroops = BigInt(Math.round(numericAmount * 1e7));
+    setTxStatus("signing");
     setTxError(null);
     setTxHash(null);
 
     try {
-      const bet = await placeBet(side, stroops);
-      setTxStatus("success");
+      const bet = await placeBet(side, submitStroops);
+      setTxStatus("confirmed");
       setTxHash(bet.id);
       onBetPlaced?.(bet);
       setSide(null);
@@ -198,7 +218,7 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
         }}
         min={MIN_AMOUNT_XLM}
         max={MAX_AMOUNT_XLM}
-        estimatedPayout={estimate ? BigInt(Math.round(estimate.payoutXlm * 1e7)) : null}
+        estimatedPayout={payoutEstimate}
         disabled={allDisabled}
       />
 
@@ -232,6 +252,57 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
               {isEstimating || !formatted.payout ? "Estimating…" : `${formatted.payout} XLM`}
             </dd>
           </div>
+
+          {/* Payout quote panel */}
+          {side && (
+            <div className="pt-2 border-t border-gray-700/50 mt-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs">
+                  <span className="text-gray-500">Live quote</span>
+                  {isQuoteLoading && (
+                    <span className="text-gray-500">Refreshing…</span>
+                  )}
+                  {!isQuoteLoading && quotedAt && (
+                    <span
+                      className={isQuoteStale ? "text-amber-400" : "text-gray-500"}
+                      aria-live="polite"
+                    >
+                      {isQuoteStale ? "⚠ Stale" : "✓"} &middot; {formatRelativeAge(quotedAt)}
+                    </span>
+                  )}
+                  {!isQuoteLoading && quoteError && !quotedAt && (
+                    <span className="text-red-400" role="alert" aria-live="polite">
+                      Quote unavailable
+                    </span>
+                  )}
+                </div>
+                {/* Manual refresh — always available when inputs are valid */}
+                <button
+                  type="button"
+                  onClick={refreshQuote}
+                  disabled={isQuoteLoading}
+                  aria-label="Refresh payout quote"
+                  className={`text-xs text-amber-400 hover:text-amber-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors ${focusRing}`}
+                >
+                  ↻ Refresh
+                </button>
+              </div>
+
+              {/* Stale quote warning */}
+              {isQuoteStale && !isQuoteLoading && (
+                <p role="status" className="mt-1 text-xs text-amber-400">
+                  This quote may be outdated. Refresh for the latest estimate.
+                </p>
+              )}
+
+              {/* Failed refresh error — keep visible alongside previous estimate */}
+              {quoteError && (
+                <p role="alert" className="mt-1 text-xs text-red-400">
+                  {quoteError.message}
+                </p>
+              )}
+            </div>
+          )}
         </dl>
       )}
 
@@ -257,6 +328,10 @@ export function BetForm({ market, onBetPlaced }: BetFormProps): JSX.Element {
           txHash={txHash ?? undefined}
           errorMessage={txError ?? undefined}
           onClose={() => setTxStatus(null)}
+          onRetry={() => {
+            setTxStatus(null);
+            setTxError(null);
+          }}
         />
       )}
     </section>

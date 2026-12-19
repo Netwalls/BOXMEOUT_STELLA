@@ -1380,6 +1380,58 @@ impl MarketContract {
         bets
     }
 
+    /// Returns a stable page of bets placed by `bettor` in this market.
+    ///
+    /// Read-only — does not modify state. Bets are kept in creation order
+    /// (the order in which they were placed), so a given `offset` always
+    /// refers to the same bet across calls as long as no new bets are added
+    /// before it. Use together with [`get_bets_by_address`] when the full
+    /// collection is still needed.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The Soroban execution environment.
+    /// * `bettor` - Address whose bets should be retrieved.
+    /// * `offset` - Zero-based index into the bettor's bet-creation order to start from.
+    /// * `limit` - Maximum number of bets to return in this page.
+    ///
+    /// # Returns
+    ///
+    /// Returns a [`Vec<Bet>`] of at most `limit` bets starting at `offset`.
+    /// Returns an empty `Vec` if `bettor` has no bets, or if `offset` is at or
+    /// past the end of the bettor's bets.
+    pub fn get_bets_by_address_paginated(
+        env: Env,
+        bettor: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<Bet> {
+        let bet_ids: Vec<Bytes> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::BetsByAddr(bettor))
+            .unwrap_or(Vec::new(&env));
+
+        let mut page = Vec::new(&env);
+        if limit == 0 {
+            return page;
+        }
+
+        let total = bet_ids.len();
+        if offset >= total {
+            return page;
+        }
+
+        let end = offset.saturating_add(limit).min(total);
+        for i in offset..end {
+            let id = bet_ids.get(i).unwrap();
+            if let Some(bet) = env.storage().persistent().get(&DataKey::Bet(id)) {
+                page.push_back(bet);
+            }
+        }
+        page
+    }
+
     /// Estimates the payout for a bet based on current pool sizes.
     ///
     /// Uses the same formula as [`claim_winnings`] but does not modify state.

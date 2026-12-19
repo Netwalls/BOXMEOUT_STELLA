@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, Suspense } from "react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useMarkets } from "@/hooks/useMarkets";
 import {
@@ -14,7 +14,9 @@ import {
   serializeMarketFilters,
 } from "@/components/MarketFilterBar";
 import { MarketList } from "@/components/MarketList";
-import { Market, MarketStatus } from "@/lib/api";
+import { MarketStatus } from "@/lib/api";
+import { useWatchlist } from "@/hooks/useWatchlist";
+import { STELLAR_NETWORK } from "@/lib/config";
 
 /** Client-side ordering for the selected sort option. Never mutates `markets`. */
 export function sortMarkets(markets: Market[], sort: SortOption): Market[] {
@@ -50,7 +52,13 @@ function HomeInner(): JSX.Element {
   const pathname = usePathname() ?? "/";
   const searchParams = useSearchParams();
 
-  const { status: statusTab, weightClass, sort } = parseMarketFilters(searchParams);
+  const statusTab = parseStatusTab(searchParams.get("status"));
+  const weightClass = searchParams.get("weightClass") ?? "";
+  const watchlistOnly = searchParams.get("watchlist") === "1";
+  const [sort, setSort] = useState<SortOption>("newest");
+  const { watchlist } = useWatchlist(STELLAR_NETWORK);
+  const resultsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const [focusResults, setFocusResults] = useState(false);
 
   // Build API filters — only pass status when it's not "All"
   const filters = useMemo(
@@ -62,6 +70,12 @@ function HomeInner(): JSX.Element {
   );
 
   const { markets, isLoading, error } = useMarkets(filters);
+
+  // Watchlist filter is applied client-side on top of the server filters.
+  const visibleMarkets = useMemo(
+    () => (watchlistOnly ? markets.filter((m) => watchlist.includes(m.id)) : markets),
+    [markets, watchlist, watchlistOnly]
+  );
 
   // Build weight-class options from loaded markets
   const weightClasses = useMemo(() => {
@@ -85,23 +99,30 @@ function HomeInner(): JSX.Element {
 
   // Each change pushes a history entry so Back/Forward step through filters.
   const updateURL = useCallback(
-    (patch: Partial<MarketFilters>) => {
-      router.push(hrefFor({ status: statusTab, weightClass, sort, ...patch }), { scroll: false });
+    (nextStatus: StatusTab, nextWeightClass: string, nextWatchlistOnly: boolean = watchlistOnly) => {
+      const params = new URLSearchParams();
+      if (nextStatus !== "All") params.set("status", nextStatus);
+      if (nextWeightClass) params.set("weightClass", nextWeightClass);
+      if (nextWatchlistOnly) params.set("watchlist", "1");
+      const qs = params.toString();
+      router.push(qs ? `/?${qs}` : "/", { scroll: false });
     },
-    [router, hrefFor, statusTab, weightClass, sort]
+    [router, watchlistOnly]
   );
 
-  // A direct link with unsupported values (e.g. ?status=bogus&sort=x) is
-  // rewritten in place to its normalized form, without adding a history entry.
-  const currentQs = searchParams.toString();
+  // F-201: leave the watchlist view but keep every other active filter, then
+  // move focus to the results heading once the full list has rendered.
+  const clearWatchlistFilter = useCallback(() => {
+    updateURL(statusTab, weightClass, false);
+    setFocusResults(true);
+  }, [updateURL, statusTab, weightClass]);
+
   useEffect(() => {
-    const canonical = serializeMarketFilters({ status: statusTab, weightClass, sort }, searchParams);
-    if (canonical !== currentQs) {
-      router.replace(canonical ? `${pathname}?${canonical}` : pathname, { scroll: false });
+    if (focusResults && !watchlistOnly) {
+      resultsHeadingRef.current?.focus();
+      setFocusResults(false);
     }
-    // currentQs fully describes searchParams
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentQs, statusTab, weightClass, sort, pathname, router]);
+  }, [focusResults, watchlistOnly]);
 
   return (
     <>
@@ -144,6 +165,28 @@ function HomeInner(): JSX.Element {
         onClearAll={() => updateURL(DEFAULT_MARKET_FILTERS)}
       />
 
+      {/* Watchlist toggle */}
+      <div className="mb-4 flex items-center justify-between gap-3">
+        <h2
+          ref={resultsHeadingRef}
+          tabIndex={-1}
+          id="market-results-heading"
+          className="text-lg font-semibold text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
+        >
+          {watchlistOnly ? "Watchlist markets" : "Markets"}
+        </h2>
+        <button
+          type="button"
+          aria-pressed={watchlistOnly}
+          onClick={() => updateURL(statusTab, weightClass, !watchlistOnly)}
+          className={`px-3 py-1.5 rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+            watchlistOnly ? "bg-amber-500 text-black" : "bg-gray-800 text-gray-300 hover:text-white"
+          }`}
+        >
+          ★ Watchlist only
+        </button>
+      </div>
+
       {/* Error state */}
       {error && (
         <div
@@ -155,11 +198,15 @@ function HomeInner(): JSX.Element {
       )}
 
       {/* Market grid — passes the filter so MarketList can show the right empty message */}
-      <MarketList
-        markets={sortedMarkets}
-        isLoading={isLoading}
-        filter={statusTab !== "All" ? (statusTab as MarketStatus) : undefined}
-      />
+      <section aria-labelledby="market-results-heading">
+        <MarketList
+          markets={visibleMarkets}
+          isLoading={isLoading}
+          filter={statusTab !== "All" ? (statusTab as MarketStatus) : undefined}
+          watchlistActive={watchlistOnly}
+          onClearWatchlist={clearWatchlistFilter}
+        />
+      </section>
     </>
   );
 }

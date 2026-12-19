@@ -12,6 +12,9 @@
  * Each check runs with an individual timeout (5 s by default) so a hung
  * dependency does not stall the entire probe indefinitely.
  *
+ * B-164: while the instance is shutting down it answers 503
+ * { status: "shutting_down" } without running the dependency checks.
+ *
  * B-160: the response also includes `maintenance`, the current read-only mode
  * state. Maintenance does not make the service "not ready", since reads still work.
  *
@@ -23,22 +26,34 @@
  * Returns 503 with { status: "not_ready", checks: { ... } } if db, RPC or the
  * indexer fails, including per-dependency status and (in non-production) the
  * error message.
+ *
+ * B-163: worker readiness by role. `workers` reports every background worker
+ * role this process is configured to run (WORKER_ROLES, see
+ * lib/worker-registry.ts) with a per-role state of starting, running or stopped,
+ * and an aggregate status:
+ *   - healthy:  all required roles are running, or the deployment is API-only
+ *               (`workers.mode = "api-only"`): no effect on the response.
+ *   - starting: a required role has not started yet → 503 with status "starting".
+ *   - degraded: a required role is stopped → 503 with status "degraded", since
+ *               the jobs that role owns are no longer being processed.
+ * `checks.workers` mirrors the aggregate as ok / starting / error so clients
+ * that only read `checks` still see the failure.
  */
 
 import type { Request, Response } from "express";
 import Redis from "ioredis";
 import { db } from "../../db";
 import { getRpcServer } from "../../lib/soroban";
-import { getMaintenanceState } from "../../services/maintenance.service";
 import { ok } from "../response";
 import { redisErrorsTotal } from "../../metrics";
+import { getWorkerReadiness, type WorkerReadiness } from "../../lib/worker-registry";
 
 const CHECK_TIMEOUT_MS = 5_000;
 
 /** Default maximum indexer lag, in ledgers (about 10 minutes at ~5 s per ledger). */
 const DEFAULT_MAX_INDEXER_LAG_LEDGERS = 120;
 
-type CheckStatus = "ok" | "degraded" | "error";
+type CheckStatus = "ok" | "degraded" | "starting" | "error";
 
 interface DependencyResult {
   status: CheckStatus;
@@ -114,10 +129,7 @@ async function checkIndexer(): Promise<DependencyResult> {
   try {
     const server = getRpcServer();
     const [state, latest] = await withTimeout(
-      Promise.all([
-        db.indexerState.findUnique({ where: { id: 1 } }),
-        server.getLatestLedger(),
-      ]),
+      Promise.all([db.indexerState.findUnique({ where: { id: 1 } }), server.getLatestLedger()]),
       CHECK_TIMEOUT_MS,
       "indexer"
     );
@@ -136,6 +148,17 @@ async function checkIndexer(): Promise<DependencyResult> {
   }
 }
 
+function checkWorkers(workers: WorkerReadiness): DependencyResult {
+  if (workers.status === "healthy") return { status: "ok" };
+  const affected = Object.entries(workers.roles)
+    .filter(([, role]) => role?.state !== "running")
+    .map(([name, role]) => `${name} ${role?.state}`)
+    .join(", ");
+  return workers.status === "starting"
+    ? { status: "starting", error: `workers starting: ${affected}` }
+    : { status: "error", error: `required workers not running: ${affected}` };
+}
+
 function errorMessage(err: unknown): string {
   if (process.env.NODE_ENV === "production") {
     // Do not leak internal error details in production
@@ -148,6 +171,13 @@ function errorMessage(err: unknown): string {
  * GET /ready
  */
 export async function readinessHandler(req: Request, res: Response): Promise<void> {
+  // B-164: once shutdown begins, report not ready without probing dependencies
+  // so the load balancer takes this instance out of rotation immediately.
+  if (isShuttingDown()) {
+    ok(res, { status: "shutting_down" }, { status: 503 });
+    return;
+  }
+
   const [dbResult, redisResult, rpcResult, indexerResult] = await Promise.all([
     checkDb(),
     checkRedis(),
@@ -155,18 +185,26 @@ export async function readinessHandler(req: Request, res: Response): Promise<voi
     checkIndexer(),
   ]);
 
+  const workers = getWorkerReadiness();
+
   const checks = {
     db: dbResult,
     redis: redisResult,
     rpc: rpcResult,
     indexer: indexerResult,
+    workers: checkWorkers(workers),
   };
 
   const coreOk = [checks.db, checks.rpc, checks.indexer].every((c) => c.status === "ok");
   if (!coreOk) {
-    ok(res, { status: "not_ready", checks }, { status: 503 });
+    ok(res, { status: "not_ready", checks, workers }, { status: 503 });
     return;
   }
 
-  ok(res, { status: checks.redis.status === "ok" ? "ok" : "degraded", checks });
+  if (workers.status !== "healthy") {
+    ok(res, { status: workers.status, checks, workers }, { status: 503 });
+    return;
+  }
+
+  ok(res, { status: checks.redis.status === "ok" ? "ok" : "degraded", checks, workers });
 }

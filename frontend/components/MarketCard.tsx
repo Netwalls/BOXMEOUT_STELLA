@@ -3,10 +3,15 @@ import { Market, MarketStatus } from "@/lib/api";
 import { MarketStatusBadge } from "./MarketStatusBadge";
 import { MarketOddsBar } from "./MarketOddsBar";
 import { CountdownTimer } from "./CountdownTimer";
+import { TimeZoneMode, formatEventDateTime, timeZoneLabel } from "@/lib/eventTime";
 
 export interface MarketCardProps {
   market: Market;
   showOdds?: boolean;
+  /** Whether this market is on the visitor's watchlist. Enables the watch toggle when set. */
+  isWatched?: boolean;
+  /** Called when the visitor toggles the watch button. */
+  onToggleWatch?: (marketId: string) => void;
 }
 
 /** Returns the bottom-section content for each market status */
@@ -85,8 +90,13 @@ function MarketCardFooter({ market }: { market: Market }): JSX.Element {
   }
 }
 
-export default function MarketCard({ market, showOdds = true }: MarketCardProps): JSX.Element {
-  return (
+export default function MarketCard({
+  market,
+  showOdds = true,
+  isWatched,
+  onToggleWatch,
+}: MarketCardProps): JSX.Element {
+  const card = (
     <Link
       href={`/markets/${market.id}`}
       aria-label={`${market.fighterA.name} versus ${market.fighterB.name}, ${market.status}`}
@@ -100,16 +110,49 @@ export default function MarketCard({ market, showOdds = true }: MarketCardProps)
         <MarketStatusBadge status={market.status} />
       </div>
 
-      {/* Weight class + date */}
-      <p className="text-xs text-gray-500 mb-3">
-        {market.fighterA.weightClass} ·{" "}
+      {/* Weight class + fight start, labelled with the zone it is shown in */}
+      <p className="text-xs text-gray-500 mb-1">
+        {market.fighterA.weightClass} · Fight{" "}
         <time dateTime={market.scheduledAt}>
-          {new Date(market.scheduledAt).toLocaleDateString()}
-        </time>
+          {formatEventDateTime(market.scheduledAt, timeZoneMode)}
+        </time>{" "}
+        <span data-testid="market-card-tz" className="text-gray-400">
+          {zone}
+        </span>
+      </p>
+      <p className="text-xs text-gray-500 mb-3">
+        Bets close{" "}
+        <time dateTime={market.bettingEndsAt}>
+          {formatEventDateTime(market.bettingEndsAt, timeZoneMode)}
+        </time>{" "}
+        {zone}
       </p>
 
       {/* Status-specific footer */}
       <MarketCardFooter market={market} />
     </Link>
+  );
+
+  if (!onToggleWatch) return card;
+
+  const watched = Boolean(isWatched);
+  // The toggle sits outside the link so it isn't a nested interactive element.
+  return (
+    <div className="relative">
+      {card}
+      <button
+        type="button"
+        onClick={() => onToggleWatch(market.id)}
+        aria-pressed={watched}
+        aria-label={`${watched ? "Remove" : "Add"} ${market.fighterA.name} versus ${market.fighterB.name} ${watched ? "from" : "to"} watchlist`}
+        className={`absolute bottom-3 right-3 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+          watched
+            ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
+            : "bg-gray-700/80 text-gray-300 hover:bg-gray-700"
+        }`}
+      >
+        <span aria-hidden="true">{watched ? "★" : "☆"}</span> {watched ? "Watching" : "Watch"}
+      </button>
+    </div>
   );
 }

@@ -41,6 +41,8 @@ export interface Bet {
   placedAt: string;
   claimed: boolean;
   payout: string | null;
+  /** Hash of the claim/refund transaction that settled this bet; absent on legacy rows. */
+  settlementTxHash?: string | null;
 }
 
 export interface MarketStats {
@@ -176,6 +178,9 @@ const betSchema = z.object({
   placedAt: z.string(),
   claimed: z.boolean(),
   payout: bigintString.nullable(),
+  // Format is checked at render time (isValidTxHash) so one bad hash can't
+  // fail the whole portfolio response.
+  settlementTxHash: z.string().nullable().optional(),
 }) satisfies z.ZodType<Bet>;
 
 const marketStatsSchema = z.object({
@@ -461,6 +466,44 @@ export async function fetchLeaderboard(period: LeaderboardPeriod): Promise<Leade
   return apiFetch(`/api/leaderboard?period=${period}`, z.array(leaderboardEntrySchema));
 }
 
+const leaderboardRankEntrySchema = z.object({
+  rank: z.number().int().positive(),
+  bettor: z.string(),
+  realisedProfit: z.string(), // stroops, as a string
+  totalStaked: z.string(),
+  totalPayout: z.string(),
+  settledBets: z.number().int().nonnegative(),
+  wonBets: z.number().int().nonnegative(),
+  winRate: z.number(),
+  roi: z.number(),
+});
+
+const leaderboardRankSchema = z.object({
+  period: z.enum(["7d", "30d", "all"]),
+  minBets: z.number().int().positive(),
+  rankedBettors: z.number().int().nonnegative(),
+  /** null when the wallet is unranked for the period. */
+  entry: leaderboardRankEntrySchema.nullable(),
+});
+
+export type LeaderboardRank = z.infer<typeof leaderboardRankSchema>;
+
+/**
+ * GET /api/leaderboard/rank/:address?period=7d|30d|all
+ * Returns one wallet's position across all qualifying bettors, not only the displayed page.
+ */
+export async function fetchLeaderboardRank(
+  address: string,
+  period: LeaderboardPeriod,
+  signal?: AbortSignal
+): Promise<LeaderboardRank> {
+  return apiFetch(
+    `/api/leaderboard/rank/${encodeURIComponent(address)}?period=${period}`,
+    leaderboardRankSchema,
+    { signal }
+  );
+}
+
 // ─── ADMIN ────────────────────────────────────────────────────────────────────
 
 export interface AdminMarketResolution {
@@ -566,7 +609,7 @@ export async function updateOracle(
 
 // ─── SYSTEM STATUS (F-155) ───────────────────────────────────────────────────
 
-export type DependencyState = "ok" | "error";
+export type DependencyState = "ok" | "degraded" | "starting" | "error";
 
 export interface DependencyCheck {
   status: DependencyState;
@@ -576,18 +619,18 @@ export interface DependencyCheck {
 
 /** Body returned by GET /ready. Present on both 200 and 503 responses. */
 export interface ReadinessReport {
-  status: "ok" | "not_ready";
+  status: "ok" | "degraded" | "starting" | "not_ready";
   checks: Record<string, DependencyCheck>;
 }
 
 const dependencyCheckSchema = z.object({
-  status: z.enum(["ok", "error"]),
+  status: z.enum(["ok", "degraded", "starting", "error"]),
   error: z.string().optional(),
   lagLedgers: z.number().optional(),
 });
 
 const readinessReportSchema = z.object({
-  status: z.enum(["ok", "not_ready"]),
+  status: z.enum(["ok", "degraded", "starting", "not_ready"]),
   checks: z.record(dependencyCheckSchema),
 }) satisfies z.ZodType<ReadinessReport>;
 

@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MarketDetailClient } from "./MarketDetailClient";
 import { Market, Bet } from "@/lib/api";
 import { stellarExpertContractUrl, truncateAddress } from "@/lib/stellar";
+import * as icsLib from "@/lib/ics";
 
 // Stub ResizeObserver for Recharts in jsdom
 global.ResizeObserver = class {
@@ -159,5 +160,111 @@ describe("MarketDetailClient contract explorer & copy features", () => {
       "href",
       stellarExpertContractUrl(marketWithoutContract.id)
     );
+  });
+});
+
+// ─── Calendar download (F-189 / Issue #1700) ─────────────────────────────────
+
+describe("MarketDetailClient — Add to Calendar button", () => {
+  let downloadIcsSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    downloadIcsSpy = jest.spyOn(icsLib, "downloadIcsEvent").mockImplementation(() => "fight.ics");
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("renders the Add to Calendar button when scheduledAt is present and valid", () => {
+    render(
+      <MarketDetailClient
+        marketId={mockMarket.id}
+        initialMarket={mockMarket}
+        initialBets={[]}
+        initialOddsHistory={[]}
+      />
+    );
+
+    expect(
+      screen.getByRole("button", { name: /add.*to calendar/i })
+    ).toBeInTheDocument();
+  });
+
+  it("triggers downloadIcsEvent with the correct title and scheduledAt when clicked", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <MarketDetailClient
+        marketId={mockMarket.id}
+        initialMarket={mockMarket}
+        initialBets={[]}
+        initialOddsHistory={[]}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /add.*to calendar/i }));
+
+    expect(downloadIcsSpy).toHaveBeenCalledTimes(1);
+    expect(downloadIcsSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: `${mockMarket.fighterA.name} vs ${mockMarket.fighterB.name}`,
+        startUtc: mockMarket.scheduledAt,
+      })
+    );
+  });
+
+  it("includes the market URL in the downloadIcsEvent call", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <MarketDetailClient
+        marketId={mockMarket.id}
+        initialMarket={mockMarket}
+        initialBets={[]}
+        initialOddsHistory={[]}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /add.*to calendar/i }));
+
+    const callArg = downloadIcsSpy.mock.calls[0][0] as icsLib.IcsEventOptions;
+    expect(typeof callArg.url).toBe("string");
+    expect(callArg.url.length).toBeGreaterThan(0);
+  });
+
+  it("hides the Add to Calendar button when scheduledAt is absent", () => {
+    const marketNoSchedule: Market = { ...mockMarket, scheduledAt: "" };
+
+    render(
+      <MarketDetailClient
+        marketId={marketNoSchedule.id}
+        initialMarket={marketNoSchedule}
+        initialBets={[]}
+        initialOddsHistory={[]}
+      />
+    );
+
+    expect(
+      screen.queryByRole("button", { name: /add.*to calendar/i })
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides the Add to Calendar button when scheduledAt is an invalid date string", () => {
+    const marketBadDate: Market = { ...mockMarket, scheduledAt: "not-a-date" };
+
+    render(
+      <MarketDetailClient
+        marketId={marketBadDate.id}
+        initialMarket={marketBadDate}
+        initialBets={[]}
+        initialOddsHistory={[]}
+      />
+    );
+
+    expect(
+      screen.queryByRole("button", { name: /add.*to calendar/i })
+    ).not.toBeInTheDocument();
   });
 });
