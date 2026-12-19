@@ -38,6 +38,39 @@ jobs:
         working-directory: contracts
         run: cargo build --release --target wasm32-unknown-unknown
 
+      - name: Report WASM artifact sizes
+        working-directory: contracts
+        run: |
+          set -euo pipefail
+          out="wasm-sizes.csv"
+          echo "crate,bytes,sha256" > "$out"
+          shopt -s nullglob
+          wasms=(target/wasm32-unknown-unknown/release/*.wasm)
+          if [ ${#wasms[@]} -eq 0 ]; then
+            echo "::warning::No WASM artifacts found under target/wasm32-unknown-unknown/release; reporting empty size trend data."
+          fi
+          for wasm in "${wasms[@]}"; do
+            name="$(basename "$wasm" .wasm)"
+            bytes="$(wc -c < "$wasm" | tr -d ' ')"
+            sha="$(sha256sum "$wasm" | awk '{print $1}')"
+            echo "${name},${bytes},${sha}" >> "$out"
+            echo "WASM size: ${name} = ${bytes} bytes (sha256 ${sha})"
+          done
+          {
+            echo "### WASM artifact sizes"
+            echo
+            echo '```csv'
+            cat "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload WASM size trend data
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-sizes-${{ github.sha }}
+          path: contracts/wasm-sizes.csv
+          if-no-files-found: warn
+
       - name: Run contract tests
         working-directory: contracts
         run: cargo test --release
@@ -141,3 +174,48 @@ jobs:
         run: |
           echo "::error::ABI specs are out of date. Regenerate contracts/abi/ and commit the changes."
           exit 1
+
+  offline-artifact-verification:
+    name: Verify released artifacts offline
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify local fixture artifact set
+        run: |
+          set -euo pipefail
+          fixtures="contracts/tests/fixtures/artifacts"
+          checksums="$fixtures/SHA256SUMS"
+
+          if [ ! -f "$checksums" ]; then
+            echo "::error::Missing checksum manifest at $checksums"
+            exit 1
+          fi
+
+          echo "==> Case 1: valid artifact set"
+          (cd "$fixtures" && sha256sum --check --strict SHA256SUMS)
+
+          echo "==> Case 2: missing artifact must fail"
+          tmp="$(mktemp -d)"
+          cp -r "$fixtures/." "$tmp/"
+          first_artifact="$(awk 'NR==1 {print $2}' "$checksums")"
+          rm -f "$tmp/$first_artifact"
+          if (cd "$tmp" && sha256sum --check --strict SHA256SUMS >/dev/null 2>&1); then
+            echo "::error::Verification unexpectedly passed with missing artifact: $first_artifact"
+            exit 1
+          fi
+          echo "Missing artifact correctly detected: $first_artifact"
+
+          echo "==> Case 3: modified artifact must fail"
+          tmp2="$(mktemp -d)"
+          cp -r "$fixtures/." "$tmp2/"
+          printf 'tampered' >> "$tmp2/$first_artifact"
+          if (cd "$tmp2" && sha256sum --check --strict SHA256SUMS >/dev/null 2>&1); then
+            echo "::error::Verification unexpectedly passed with modified artifact: $first_artifact"
+            exit 1
+          fi
+          echo "Modified artifact correctly detected: $first_artifact"
+
+          rm -rf "$tmp" "$tmp2"
+          echo "Offline artifact verification checks passed."

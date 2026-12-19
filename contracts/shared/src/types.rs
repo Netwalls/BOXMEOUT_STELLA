@@ -207,6 +207,25 @@ pub struct ClaimReceipt {
     pub claimed_at: u64,
 }
 
+/// Preview of a single bet's outcome within a batch claim preview (C-175).
+///
+/// Mirrors what `claim_all`/`claim_winnings` would do for this bet without
+/// mutating any state. Returned in bulk by `preview_claim_batch`.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct ClaimPreview {
+    /// Unique bet identifier.
+    pub bet_id: Bytes,
+    /// Whether this bet would be claimable right now (exists, owned by the
+    /// queried bettor, wins the resolved outcome, and is not yet claimed).
+    pub claimable: bool,
+    /// Whether this bet has already been claimed.
+    pub already_claimed: bool,
+    /// Pro-rata payout this bet would receive if claimed now, in stroops.
+    /// `0` when `claimable` is `false`.
+    pub amount: i128,
+}
+
 /// Protocol-wide configuration read by markets.
 #[contracttype]
 #[derive(Clone, Debug)]
@@ -251,6 +270,22 @@ pub struct FightDetails {
     pub venue: String,
     /// Whether this is a title fight.
     pub title_fight: bool,
+}
+
+/// Public snapshot of the treasury fee parameters.
+///
+/// Exposes the current fee rate in basis points alongside the denominator used
+/// to interpret it and the address that receives collected fees, so callers can
+/// render an accounting preview without replicating the basis-point convention.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeeSchedule {
+    /// Current fee rate in basis points.
+    pub fee_bp: u32,
+    /// Basis-point denominator (1 bp = 1 / `bps_denominator`).
+    pub bps_denominator: u32,
+    /// Address that receives protocol fees.
+    pub fee_recipient: Address,
 }
 
 /// Legacy market configuration; prefer `ProtocolConfig`.

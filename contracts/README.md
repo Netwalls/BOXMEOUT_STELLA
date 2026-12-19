@@ -69,6 +69,58 @@ The hash from step 3 must match the entry in the release's `SHA256SUMS` file,
 and the hash from step 4 must match the same value. If they differ, the deployed
 contract was not built from that commit.
 
+### Offline verification of released artifacts
+
+Operators who have already downloaded a release do not need to rebuild anything
+or run a deployment to check integrity. Every release ships the optimised
+`.wasm` files together with a `SHA256SUMS` file listing the expected digest of
+each artifact. Verification is a purely local, offline operation.
+
+**Expected artifact set.** A release contains one optimised wasm per contract
+(`market.wasm`, `market_factory.wasm`, `treasury.wasm`) plus `SHA256SUMS`. The
+`SHA256SUMS` file has one line per wasm in standard `sha256sum` format:
+
+```
+<sha256>  market.wasm
+<sha256>  market_factory.wasm
+<sha256>  treasury.wasm
+```
+
+**Verify a downloaded release.** Put the wasm files and `SHA256SUMS` in the same
+directory and run the check from that directory:
+
+```bash
+# Valid case: every artifact matches its checksum (exit code 0)
+sha256sum --check --strict SHA256SUMS
+
+# Missing case: a wasm file was not downloaded (non-zero exit, "No such file")
+sha256sum --check --strict SHA256SUMS
+
+# Modified case: a wasm file was tampered with or corrupted (non-zero exit,
+# "FAILED" for the affected entry)
+sha256sum --check --strict SHA256SUMS
+```
+
+`--strict` makes `sha256sum` fail on malformed lines as well as mismatches, so a
+non-zero exit code means the artifact set must not be trusted. Re-download the
+affected files from the release and re-run the check.
+
+**Repeatable check.** The same verification is automated in CI by
+`.github/workflows/contracts-ci.yml`, which runs a dedicated artifact
+verification job against local fixtures covering the valid, missing and modified
+cases. Run it locally before publishing a release:
+
+```bash
+# From the repository root, after building the optimised wasm artifacts
+cd contracts
+sha256sum target/wasm32-unknown-unknown/release/*.wasm > SHA256SUMS
+sha256sum --check --strict SHA256SUMS
+```
+
+The CI job fails if any of the three cases does not behave as expected, so a
+green run confirms both the checksum file format and the verification procedure
+documented above.
+
 ## Contracts
 
 ### Treasury
@@ -113,6 +165,79 @@ For verified `stellar contract invoke` examples covering every public entrypoint
 of the factory, market and treasury (including how to pass `Bytes` ids,
 `Address`, enums such as `Outcome`/`BetSide` and `Option` values), see
 [`docs/contracts-cli.md`](../docs/contracts-cli.md).
+
+## Using the contract bindings from Node
+
+Backend scripts (indexers, settlement jobs, admin tooling) can call the
+contracts without a browser wallet by importing the generated contract
+bindings and talking to Soroban RPC directly.
+
+The example below is a read-only query against a placeholder contract address.
+It shows typed argument construction (a `Bytes` market id and an `i128`
+amount) and how integers are handled.
+
+```js
+// backend/query-market.mjs
+import { Contract, Networks, TransactionBuilder, BASE_FEE, rpc, scValToNative } from '@stellar/stellar-sdk';
+import { Client as FactoryClient } from './bindings/factory.js'; // generated bindings
+
+// Placeholder addresses — replace with your deployed ids.
+const RPC_URL = 'https://soroban-testnet.stellar.org';
+const FACTORY_ID = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
+const MARKET_ID = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4';
+
+const server = new rpc.Server(RPC_URL);
+
+// Typed argument construction: Bytes ids are passed as Buffers/Uint8Arrays,
+// addresses as strings, and i128/u64 values as BigInt.
+const marketId = Buffer.from('market-001', 'utf8'); // Bytes
+const amount = 1_000_000n;                          // i128, in stroops (1 XLM = 10_000_000n)
+
+const factory = new FactoryClient({
+  contractId: FACTORY_ID,
+  networkPassphrase: Networks.TESTNET,
+  rpcUrl: RPC_URL,
+});
+
+// Read-only query — no signing key required.
+const market = await factory.get_market_info({ market_id: marketId });
+console.log('market:', market);
+
+// Integer handling: i128/u64 come back as BigInt (or string for very large
+// values). Keep them as BigInt/string end-to-end; never coerce to Number.
+const poolA = BigInt(market.pool_a);
+const poolB = BigInt(market.pool_b);
+console.log(`pool A: ${poolA} stroops, pool B: ${poolB} stroops`);
+console.log(`total: ${(poolA + poolB) / 10_000_000n} XLM`);
+```
+
+### Integer handling notes
+
+- **Stroops**: all token amounts are `i128` in stroops (`1 XLM = 10_000_000`).
+- **BigInt**: `i128` and `u64` values are represented as `BigInt` in JS. Pass
+  them as `BigInt` literals (`1_000_000n`) when constructing arguments and keep
+  them as `BigInt`/`string` when reading results — converting to `Number` loses
+  precision above `2^53 - 1`.
+- **Bytes**: `Bytes` ids (market ids, bet ids) are passed as `Buffer` or
+  `Uint8Array` and returned as `Buffer`/`Uint8Array`; decode with `.toString('utf8')`
+  or `.toString('hex')` as appropriate.
+- **Addresses**: `Address` values are passed and returned as Stellar `G...`/`C...`
+  strings.
+
+### Example smoke check
+
+The example ships with a smoke check that runs the script against a **mocked
+RPC** (no network access or funded account required) and asserts the typed
+arguments and integer handling behave as documented. It runs on the supported
+Node version (Node 20 LTS, matching CI):
+
+```bash
+node --test backend/query-market.smoke.test.mjs
+```
+
+The smoke check stubs `rpc.Server` so `get_market_info` returns a fixture
+`Market` struct, then verifies the `Bytes` market id and `i128` pool values are
+handled as `Buffer` and `BigInt` respectively.
 
 ## Events Reference
 

@@ -44,6 +44,8 @@ interface WalletState {
   connected: boolean;
   walletNotInstalled: boolean;
   networkPassphrase: string | null;
+  /** Increments whenever the selected account changes (connect, switch, disconnect). */
+  accountVersion: number;
 }
 
 const initialState: WalletState = {
@@ -51,6 +53,7 @@ const initialState: WalletState = {
   connected: false,
   walletNotInstalled: false,
   networkPassphrase: null,
+  accountVersion: 0,
 };
 
 export interface UseWalletResult {
@@ -59,6 +62,11 @@ export interface UseWalletResult {
   walletNotInstalled: boolean;
   networkPassphrase: string | null;
   isNetworkMismatched: boolean;
+  /**
+   * Monotonic counter bumped whenever the selected account changes. Consumers
+   * (e.g. BetForm's review step) can watch this to invalidate stale details.
+   */
+  accountVersion: number;
   connect: () => Promise<void>;
   disconnect: () => void;
   signTransaction: (xdr: string) => Promise<string>;
@@ -97,7 +105,13 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      setState((prev) => ({ ...prev, address, connected: true, walletNotInstalled: false }));
+      setState((prev) => ({
+        ...prev,
+        address,
+        connected: true,
+        walletNotInstalled: false,
+        accountVersion: prev.address === address ? prev.accountVersion : prev.accountVersion + 1,
+      }));
       await refreshNetwork();
     } catch {
       // Silent restore failed; leave the wallet disconnected without surfacing an error.
@@ -111,7 +125,13 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       const { address } = await kit.authModal();
       const chosenId = kit.selectedModule?.productId;
       if (chosenId) persistLastWalletId(chosenId);
-      setState((prev) => ({ ...prev, address, connected: true, walletNotInstalled: false }));
+      setState((prev) => ({
+        ...prev,
+        address,
+        connected: true,
+        walletNotInstalled: false,
+        accountVersion: prev.address === address ? prev.accountVersion : prev.accountVersion + 1,
+      }));
       await refreshNetwork();
     } catch {
       setState((prev) => ({ ...prev, walletNotInstalled: true }));
@@ -127,7 +147,13 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     } catch {
       // Clearing local state below is enough for the app even if the wallet refuses.
     }
-    setState((prev) => ({ ...prev, address: null, connected: false, networkPassphrase: null }));
+    setState((prev) => ({
+      ...prev,
+      address: null,
+      connected: false,
+      networkPassphrase: null,
+      accountVersion: prev.address === null ? prev.accountVersion : prev.accountVersion + 1,
+    }));
   }, []);
 
   const signTransaction = useCallback(
@@ -179,6 +205,31 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(interval);
   }, [state.connected, refreshNetwork]);
 
+  // Wallets can also switch the active account from their own UI. Poll the
+  // address while connected so consumers see the new signer before signing.
+  useEffect(() => {
+    if (!state.connected) return;
+    let cancelled = false;
+    const checkAddress = async () => {
+      try {
+        const { address } = await getWalletKit().getAddress();
+        if (cancelled || !address) return;
+        setState((prev) =>
+          prev.address === address
+            ? prev
+            : { ...prev, address, accountVersion: prev.accountVersion + 1 }
+        );
+      } catch {
+        // Wallet may be briefly unreachable; keep the last-known address.
+      }
+    };
+    const interval = setInterval(checkAddress, NETWORK_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [state.connected]);
+
   const value = useMemo<UseWalletResult>(() => {
     const isNetworkMismatched =
       state.connected &&
@@ -191,6 +242,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       walletNotInstalled: state.walletNotInstalled,
       networkPassphrase: state.networkPassphrase,
       isNetworkMismatched,
+      accountVersion: state.accountVersion,
       connect,
       disconnect,
       signTransaction,

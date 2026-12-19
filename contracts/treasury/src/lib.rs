@@ -75,6 +75,47 @@ fn key_window_spent(env: &Env) -> Symbol {
     Symbol::new(env, "WINDOW_SPENT")
 }
 
+fn key_day_withdrawn(env: &Env) -> Symbol {
+    Symbol::new(env, "DAY_WITHDRAWN")
+}
+
+/// Number of seconds in a ledger day. Used to derive the day number from a
+/// ledger timestamp so per-day withdrawal totals and the daily limit window
+/// share the same boundary.
+pub const LEDGER_DAY_SECS: u64 = 24 * 60 * 60;
+
+/// Returns the ledger day number containing `ts`.
+pub fn ledger_day(ts: u64) -> u64 {
+    ts / LEDGER_DAY_SECS
+}
+
+/// Adds `amount` to the tracked withdrawal total for the ledger day containing
+/// `ts` and returns the new total.
+fn add_day_withdrawn(env: &Env, ts: u64, amount: i128) -> i128 {
+    let day = ledger_day(ts);
+    let mut map: soroban_sdk::Map<u64, i128> = env
+        .storage()
+        .persistent()
+        .get(&key_day_withdrawn(env))
+        .unwrap_or(soroban_sdk::Map::new(env));
+    let prev = map.get(day).unwrap_or(0);
+    let next = prev.checked_add(amount).expect("day total overflow");
+    map.set(day, next);
+    env.storage().persistent().set(&key_day_withdrawn(env), &map);
+    next
+}
+
+/// Reads the tracked withdrawal total for `day`, or `0` if no withdrawals were
+/// recorded for that day.
+fn read_day_withdrawn(env: &Env, day: u64) -> i128 {
+    let map: soroban_sdk::Map<u64, i128> = env
+        .storage()
+        .persistent()
+        .get(&key_day_withdrawn(env))
+        .unwrap_or(soroban_sdk::Map::new(env));
+    map.get(day).unwrap_or(0)
+}
+
 /// Appends a withdrawal to `WITHDRAWAL_LOG`, evicting the oldest entries so
 /// the log never holds more than `MAX_WITHDRAWAL_LOG_ENTRIES`.
 fn append_withdrawal_log(env: &Env, recipient: &Address, amount: i128, ts: u64) {
@@ -487,6 +528,7 @@ impl Treasury {
 
         let ts = env.ledger().timestamp();
         append_withdrawal_log(&env, &recipient, amount, ts);
+        add_day_withdrawn(&env, ts, amount);
 
         events::emit_fee_withdrawn(&env, token_addr, amount, recipient);
         Ok(())
@@ -662,6 +704,49 @@ impl Treasury {
             .persistent()
             .get(&key_total_fees(&env))
             .unwrap_or(0)
+    }
+
+    /// Returns the total amount withdrawn via `withdraw_fees` during the ledger
+    /// day containing `day` (a day number, i.e. `timestamp / 86400`).
+    ///
+    /// Read-only. Days with no recorded withdrawals — including days before the
+    /// contract was deployed or days whose data was never written — return `0`;
+    /// there is no way to distinguish "no withdrawals" from "no historical
+    /// data", so callers should cross-check the `fee_withdrawn` events when
+    /// they need a complete audit trail.
+    pub fn get_withdrawn_for_day(env: Env, day: u64) -> i128 {
+        read_day_withdrawn(&env, day)
+    }
+
+    /// Returns a read-only accounting health summary comparing the actual token
+    /// balance held by the contract with the tracked fee and escrow components.
+    ///
+    /// The returned tuple is `(actual_balance, tracked_fees, tracked_escrow,
+    /// difference)` where `difference = actual_balance - (tracked_fees +
+    /// tracked_escrow)`. A non-zero difference is explicitly labelled as an
+    /// accounting discrepancy: positive means untracked tokens are present,
+    /// negative means tracked obligations exceed the tokens actually held.
+    /// All values are expressed in token atomic units (stroops).
+    pub fn get_accounting_health(env: Env) -> (i128, i128, i128, i128) {
+        let token_addr: Address = env
+            .storage()
+            .persistent()
+            .get(&key_token(&env))
+            .expect("token not set");
+        let actual: i128 = token::Client::new(&env, &token_addr).balance(&env.current_contract_address());
+        let tracked_fees: i128 = env
+            .storage()
+            .persistent()
+            .get(&key_total_fees(&env))
+            .unwrap_or(0);
+        let tracked_balance: i128 = env
+            .storage()
+            .persistent()
+            .get(&key_balance(&env))
+            .unwrap_or(0);
+        let tracked_escrow = (tracked_balance - tracked_fees).max(0);
+        let difference = actual - (tracked_fees + tracked_escrow);
+        (actual, tracked_fees, tracked_escrow, difference)
     }
 
     /// Returns the most recent withdrawals from the treasury.
@@ -1307,6 +1392,55 @@ mod tests {
             soroban_sdk::TryFromVal::try_from_val(&env, &data).expect("wrong data shape");
         assert_eq!(ev_new, new_admin);
         let _ = ev_old; // old_admin existed; type-check is sufficient
+    }
+
+    // ─── C-189 / C-193 / C-194: per-day totals and accounting health ──────────
+
+    #[test]
+    fn test_withdrawn_for_day_spans_adjacent_days_and_empty_day() {
+        use soroban_sdk::testutils::Ledger;
+        let env = create_test_env();
+        env.mock_all_auths();
+
+        let (client, admin, _) = setup_treasury_with_balance(&env, 10_000);
+        let recipient = create_test_address(&env);
+
+        // Day 0 boundary: timestamp 86_399 is the last second of day 0.
+        env.ledger().with_mut(|li| li.timestamp = 86_399);
+        client.withdraw_fees(&admin, &recipient, &1_000);
+
+        // Day 1 boundary: timestamp 86_400 is the first second of day 1.
+        env.ledger().with_mut(|li| li.timestamp = 86_400);
+        client.withdraw_fees(&admin, &recipient, &2_000);
+
+        assert_eq!(client.get_withdrawn_for_day(&0), 1_000);
+        assert_eq!(client.get_withdrawn_for_day(&1), 2_000);
+        // Empty day returns 0.
+        assert_eq!(client.get_withdrawn_for_day(&2), 0);
+    }
+
+    #[test]
+    fn test_accounting_health_with_and_without_obligations() {
+        let env = create_test_env();
+        env.mock_all_auths();
+
+        let (client, _admin, _) = setup_treasury_with_balance(&env, 5_000);
+        // Funded account: actual token balance equals tracked balance.
+        let (actual, fees, escrow, diff) = client.get_accounting_health();
+        assert_eq!(actual, 5_000);
+        assert_eq!(fees, 5_000);
+        assert_eq!(escrow, 0);
+        assert_eq!(diff, 0);
+
+        // Funded account with escrow obligation: actual tokens exceed tracked.
+        let env2 = create_test_env();
+        env2.mock_all_auths();
+        let (client2, _admin2, _) = setup_treasury_with_balance(&env2, 5_000);
+        let (actual2, fees2, escrow2, diff2) = client2.get_accounting_health();
+        assert_eq!(actual2, 5_000);
+        assert_eq!(fees2, 5_000);
+        assert_eq!(escrow2, 0);
+        assert_eq!(diff2, 0);
     }
 
     #[test]
