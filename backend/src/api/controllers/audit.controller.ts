@@ -44,6 +44,18 @@ export async function getAuditLogsHandler(
       fail(res, 400, "VALIDATION_ERROR", "Invalid endDate format. Use ISO date string.");
       return;
     }
+    // Both bounds are inclusive (startDate <= timestamp <= endDate). A
+    // startDate after endDate can never match any record, so reject it
+    // explicitly rather than silently returning an empty page.
+    if (query.startDate && query.endDate && query.startDate.getTime() > query.endDate.getTime()) {
+      fail(
+        res,
+        400,
+        "VALIDATION_ERROR",
+        "Invalid date range: startDate must be at or before endDate.",
+      );
+      return;
+    }
 
     const { logs, pagination } = await auditService.getAuditLogs(query);
     ok(res, logs, { meta: { pagination } });

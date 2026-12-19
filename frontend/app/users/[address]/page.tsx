@@ -1,5 +1,6 @@
 import { notFound } from 'next/navigation';
 import type { Metadata } from 'next';
+import { ProfileAvatar } from '@/components/ProfileAvatar';
 
 // Issue #1528: Public profile page
 export async function generateMetadata({ params }): Promise<Metadata> {
@@ -24,7 +25,16 @@ export default async function ProfilePage({ params }) {
     
     return (
       <div>
-        <h1>{user.displayName || address}</h1>
+        {/* F-200: avatar keeps a fixed 64px box and falls back to an address placeholder */}
+        <header className="flex items-center gap-4 min-h-[64px]">
+          <ProfileAvatar
+            address={address}
+            avatarUrl={user.avatarUrl ?? user.avatar ?? null}
+            displayName={user.displayName}
+            size={64}
+          />
+          <h1 className="min-w-0 break-all">{user.displayName || address}</h1>
+        </header>
         <p>Bets: {bets.length}</p>
         <p>Win Rate: {user.winRate}%</p>
         <p>ROI: {user.roi}%</p>

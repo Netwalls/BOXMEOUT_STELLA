@@ -11,6 +11,10 @@ const placeBet = jest.fn();
 const showToast = jest.fn();
 let isLoading: boolean = false;
 
+jest.mock("@/hooks/useMarketBets", () => ({
+  useMarketBets: () => ({ pendingIndexing: [], trackPendingBet: jest.fn() }),
+}));
+
 jest.mock("@/hooks/usePlaceBet", () => ({
   usePlaceBet: () => ({ placeBet, isLoading, error: null }),
 }));

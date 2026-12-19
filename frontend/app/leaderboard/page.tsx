@@ -3,10 +3,27 @@
 import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Trophy } from "lucide-react";
-import { fetchLeaderboard, LeaderboardEntry, LeaderboardPeriod } from "@/lib/api";
+import {
+  fetchLeaderboard,
+  fetchLeaderboardRank,
+  LeaderboardEntry,
+  LeaderboardPeriod,
+  LeaderboardRank,
+} from "@/lib/api";
+import { useWallet } from "@/hooks/useWallet";
 import { truncateAddress } from "@/lib/stellar";
 import { LoadingSkeleton } from "@/components/LoadingSkeleton";
 import { CopyButton } from "@/components/CopyButton";
+import {
+  RANKING_BASIS,
+  annotateTies,
+  describeStanding,
+  formatPeriodRange,
+  formatRangeDate,
+  getPeriodRange,
+  ordinal,
+  RankedRow,
+} from "@/lib/leaderboard";
 
 // ─── Period tab config ────────────────────────────────────────────────────────
 
@@ -47,6 +64,71 @@ function RankBadge({ rank }: { rank: number }) {
   );
 }
 
+// ─── Own-wallet rank panel (F-197) ────────────────────────────────────────────
+
+type OwnRankStatus = "disconnected" | "loading" | "error" | "ready";
+
+function formatXlm(stroops: string): string {
+  const value = Number(BigInt(stroops)) / 1e7;
+  return `${value >= 0 ? "+" : ""}${value.toFixed(2)} XLM`;
+}
+
+function OwnRankPanel({
+  status,
+  rank,
+  period,
+}: {
+  status: OwnRankStatus;
+  rank: LeaderboardRank | null;
+  period: LeaderboardPeriod;
+}): JSX.Element {
+  const scope = period === "all" ? "all time" : `the last ${period}`;
+  let body: JSX.Element;
+
+  if (status === "disconnected") {
+    body = <p className="text-gray-400">Connect your wallet to see your rank for {scope}.</p>;
+  } else if (status === "loading") {
+    body = <p className="text-gray-400" role="status">Loading your rank…</p>;
+  } else if (status === "error") {
+    body = <p className="text-red-400" role="alert">Could not load your rank. Try again later.</p>;
+  } else if (!rank || !rank.entry) {
+    // Unranked: no claimed bets in the period, or fewer than the minimum.
+    body = (
+      <p className="text-gray-400">
+        You are not ranked for {scope} yet. Ranking needs at least {rank?.minBets ?? 3} claimed bets in this period.
+      </p>
+    );
+  } else {
+    const { entry } = rank;
+    const winRate = entry.settledBets > 0 ? ((entry.wonBets / entry.settledBets) * 100).toFixed(0) : "—";
+    body = (
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-gray-200">
+        <p className="text-lg font-bold text-white">
+          Your rank: #{entry.rank}
+          <span className="text-sm font-normal text-gray-400"> of {rank.rankedBettors} ranked bettors</span>
+        </p>
+        <span className="text-amber-400 font-semibold">{formatXlm(entry.realisedProfit)}</span>
+        <span>Win rate: {winRate}{entry.settledBets > 0 ? "%" : ""}</span>
+        <span className={entry.roi >= 0 ? "text-green-400" : "text-red-400"}>
+          ROI: {entry.roi >= 0 ? "+" : ""}{entry.roi.toFixed(1)}%
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <section
+      aria-labelledby="own-rank-heading"
+      className="rounded-xl bg-gray-800 border border-gray-700 p-4 text-sm"
+    >
+      <h2 id="own-rank-heading" className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2">
+        Your rank
+      </h2>
+      {body}
+    </section>
+  );
+}
+
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export default function LeaderboardPage(): JSX.Element {
@@ -54,6 +136,31 @@ export default function LeaderboardPage(): JSX.Element {
   const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const { address, isConnected } = useWallet();
+  const [ownRank, setOwnRank] = useState<LeaderboardRank | null>(null);
+  const [ownRankStatus, setOwnRankStatus] = useState<OwnRankStatus>("disconnected");
+
+  // The connected wallet's rank is fetched separately, so it works beyond the displayed page.
+  useEffect(() => {
+    if (!isConnected || !address) {
+      setOwnRank(null);
+      setOwnRankStatus("disconnected");
+      return;
+    }
+    const controller = new AbortController();
+    setOwnRankStatus("loading");
+    fetchLeaderboardRank(address, period, controller.signal)
+      .then((data) => {
+        setOwnRank(data);
+        setOwnRankStatus("ready");
+      })
+      .catch((e) => {
+        if (controller.signal.aborted) return;
+        setOwnRank(null);
+        setOwnRankStatus("error");
+      });
+    return () => controller.abort();
+  }, [address, isConnected, period]);
 
   useEffect(() => {
     let cancelled = false;
@@ -62,7 +169,11 @@ export default function LeaderboardPage(): JSX.Element {
 
     fetchLeaderboard(period)
       .then((data) => {
-        if (!cancelled) setEntries(data);
+        if (!cancelled) {
+          setEntries(data);
+          // The window ends when the ranking was produced; use the load time.
+          setGeneratedAt(new Date());
+        }
       })
       .catch((e) => {
         if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load leaderboard.");
@@ -75,6 +186,10 @@ export default function LeaderboardPage(): JSX.Element {
       cancelled = true;
     };
   }, [period]);
+
+  const rows = annotateTies(entries);
+  const range = getPeriodRange(period, generatedAt);
+  const rangeLabel = formatPeriodRange(period, generatedAt);
 
   return (
     <div className="container mx-auto px-4 py-8 max-w-4xl space-y-6">
@@ -107,6 +222,8 @@ export default function LeaderboardPage(): JSX.Element {
         ))}
       </div>
 
+      <OwnRankPanel status={ownRankStatus} rank={ownRank} period={period} />
+
       {/* Content */}
       {isLoading ? (
         <LoadingSkeleton variant="table" count={10} />
@@ -134,9 +251,9 @@ export default function LeaderboardPage(): JSX.Element {
           >
             {/* Desktop table */}
             <div className="hidden sm:block overflow-x-auto rounded-xl border border-gray-700">
-              <table className="w-full text-sm">
+              <table className="w-full text-sm" aria-describedby="leaderboard-ranking-basis">
                 <caption className="sr-only">
-                  Leaderboard for the past {period === "all" ? "all time" : period}
+                  Leaderboard for {range ? `the past ${period}, ${rangeLabel}` : "all time"}
                 </caption>
                 <thead className="bg-gray-800">
                   <tr>
@@ -161,7 +278,8 @@ export default function LeaderboardPage(): JSX.Element {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-800">
-                  {entries.map((entry) => {
+                  {rows.map((row) => {
+                    const { entry } = row;
                     const winnings = (Number(BigInt(entry.totalWinnings)) / 1e7).toFixed(2);
                     const winRate =
                       entry.totalBets > 0
@@ -178,7 +296,7 @@ export default function LeaderboardPage(): JSX.Element {
                         }`}
                       >
                         <td className="px-4 py-3 text-center">
-                          <RankBadge rank={entry.rank} />
+                          <RankCell row={row} />
                         </td>
                         <td className="px-4 py-3">
                           <AddressCell address={entry.address} />
@@ -204,7 +322,8 @@ export default function LeaderboardPage(): JSX.Element {
 
             {/* Mobile card list */}
             <div className="sm:hidden space-y-3">
-              {entries.map((entry) => {
+              {rows.map((row) => {
+                const { entry } = row;
                 const winnings = (Number(BigInt(entry.totalWinnings)) / 1e7).toFixed(2);
                 const winRate =
                   entry.totalBets > 0
@@ -221,7 +340,7 @@ export default function LeaderboardPage(): JSX.Element {
                     }`}
                   >
                     <div className="flex items-center justify-between mb-2">
-                      <RankBadge rank={entry.rank} />
+                      <RankCell row={row} />
                       <span className="font-bold text-amber-400">{winnings} XLM</span>
                     </div>
                     <div className="mb-2">

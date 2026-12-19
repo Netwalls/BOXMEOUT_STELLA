@@ -14,15 +14,22 @@ import { db } from "../db";
 import { logger } from "../logger";
 import { redis } from "../lib/redis";
 
-export const STATS_CACHE_KEY = "stats:platform";
+// v2: snapshots include updatedAt. The new key keeps v1 entries from being read back without it.
+export const STATS_CACHE_KEY = "stats:platform:v2";
 export const STATS_CACHE_TTL_SECONDS = 30;
 
+/**
+ * Platform totals. `updatedAt` is the UTC ISO 8601 instant the aggregates were
+ * computed (#1738). A cache hit returns the stored value unchanged, so the
+ * timestamp is the same for every read until the cache is rebuilt.
+ */
 export interface PlatformStats {
   totalVolume: string;
   totalPaidOut: string;
   totalMarkets: number;
   openMarkets: number;
   uniqueBettors: number;
+  updatedAt: string;
 }
 
 interface StatsClient {
@@ -54,12 +61,21 @@ export async function computePlatformStats(client: StatsClient = db as unknown a
     totalMarkets: marketTotals._count._all,
     openMarkets,
     uniqueBettors: Number(bettorRows[0]?.count ?? 0),
+    updatedAt: new Date().toISOString(),
   };
 }
 
 /**
  * Returns cached platform stats when present, otherwise computes and caches them.
- * A Redis failure falls through to the database; it never fails the request.
+ *
+ * Freshness (#1738):
+ * - Cache hit: returns the stored snapshot as-is, including its original updatedAt.
+ * - Cache miss (or expired entry): recomputes the aggregates, stamps a new updatedAt, and caches the result.
+ * - Redis read or write failure: logged, then served from the database. The request does not fail.
+ * - Failed aggregate query: the error propagates and the controller returns 500
+ *   INTERNAL_ERROR. Nothing is written to the cache, so the last cached
+ *   snapshot is not replaced by a partial result, and the next request retries.
+ *   No stale value is served once the TTL has expired.
  */
 export async function getPlatformStats(client?: StatsClient): Promise<PlatformStats> {
   try {

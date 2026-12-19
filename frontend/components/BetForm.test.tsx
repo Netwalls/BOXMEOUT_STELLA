@@ -15,7 +15,8 @@ const market = {
   fighterA: fighter("Alpha"),
   fighterB: fighter("Bravo"),
   scheduledAt: "2026-01-01T00:00:00Z",
-  bettingEndsAt: "2026-01-01T00:00:00Z",
+  // Far future so the betting deadline (#1692) never disables Confirm here.
+  bettingEndsAt: "2099-01-01T00:00:00Z",
   status: "Open" as const,
   outcome: null,
   poolA: "0",
@@ -120,7 +121,7 @@ describe("BetForm", () => {
   });
 
   it("shows the failure message in the modal when the transaction fails", async () => {
-    mockPlaceBet.mockRejectedValue(new Error("User declined the signature"));
+    mockPlaceBet.mockRejectedValue(new Error("Transaction simulation failed"));
     render(<BetForm market={market} />);
 
     fireEvent.click(screen.getByRole("button", { name: "Bet on Bravo" }));
@@ -128,7 +129,7 @@ describe("BetForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirm Bet" }));
 
     await waitFor(() =>
-      expect(screen.getByText("User declined the signature")).toBeInTheDocument()
+      expect(screen.getByText("Transaction simulation failed")).toBeInTheDocument()
     );
     expect(screen.getByText("Transaction Failed")).toBeInTheDocument();
   });

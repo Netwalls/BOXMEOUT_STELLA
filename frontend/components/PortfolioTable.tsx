@@ -5,16 +5,34 @@ import { Bet, Market } from "@/lib/api";
 import { ClaimButton } from "./ClaimButton";
 import type { ClaimReceipt } from "./ClaimButton";
 import { useToast } from "@/components/ToastProvider";
-import {
-  PORTFOLIO_FILTERS,
-  PORTFOLIO_FILTER_SCOPE,
-  filterPortfolioBets,
-  getRealizedReturn,
-  stroopsToXlm,
-  type PortfolioFilter,
-  type RealizedKind,
-} from "@/lib/portfolioPositions";
-import { buildPortfolioCsv, downloadCsv } from "@/lib/portfolioCsv";
+import { settlementExplorerUrl } from "@/lib/stellar";
+
+/**
+ * Settlement cell: an explorer link when the bet has a valid settlement hash,
+ * otherwise one consistent "unavailable" indicator (unsettled or legacy rows).
+ */
+function SettlementCell({ bet }: { bet: Bet }): JSX.Element {
+  const url = settlementExplorerUrl(bet.settlementTxHash);
+  if (!url) {
+    return (
+      <span className="text-xs text-gray-500" data-testid={`settlement-unavailable-${bet.id}`}>
+        <span aria-hidden="true">—</span>
+        <span className="sr-only">Settlement transaction unavailable</span>
+      </span>
+    );
+  }
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="text-xs text-amber-400 underline hover:text-amber-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
+    >
+      View tx
+      <span className="sr-only"> for bet {bet.id} on Stellar Expert (opens in a new tab)</span>
+    </a>
+  );
+}
 
 export interface PortfolioTableProps {
   bets: Bet[];
@@ -277,6 +295,9 @@ export function PortfolioTable({
                 <Th label="Status" sk="status" />
                 <Th label="Realized payout / refund" sk="payout" />
                 <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider whitespace-nowrap">
+                  Settlement
+                </th>
+                <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider whitespace-nowrap">
                   Action
                 </th>
               </tr>
@@ -318,10 +339,14 @@ export function PortfolioTable({
                       </span>
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
-                      <RealizedCell bet={bet} market={m} />
+                      <SettlementCell bet={bet} />
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
-                      <ClaimButton bet={bet} market={m} onClaimed={handleClaimed} />
+                      <ClaimButton
+                        bet={bet}
+                        market={m}
+                        onClaimed={handleClaimed}
+                      />
                     </td>
                   </tr>
                 );

@@ -17,6 +17,25 @@ export interface CreateBetDTO {
   txHash?: string;
 }
 
+/**
+ * B-183 (#1736): claimed and outstanding winning positions, split out so a
+ * partially claimed portfolio is visible. Existing summary fields are unchanged.
+ */
+export interface PortfolioClaimBreakdown {
+  /** Winning bets already claimed. */
+  claimedBets: number;
+  /** Recorded payouts on claimed winning bets (same value as totalWinnings). */
+  claimedAmount: bigint;
+  /** Winning bets not yet claimed. */
+  outstandingBets: number;
+  /**
+   * Stakes on unclaimed winning bets (same value as pendingClaims). The payout
+   * is not indexed until a claim is recorded, so the stake is the only figure
+   * the indexed data can establish.
+   */
+  outstandingStake: bigint;
+}
+
 export interface PortfolioSummary {
   totalStaked: bigint;
   totalWinnings: bigint;
@@ -24,6 +43,7 @@ export interface PortfolioSummary {
   activeBets: number;
   completedBets: number;
   roi: number;
+  claims: PortfolioClaimBreakdown;
 }
 
 export type LeaderboardPeriod = "7d" | "30d" | "all";
@@ -55,11 +75,25 @@ export interface LeaderboardQuery {
   offset?: number;
 }
 
+/**
+ * Tie policy for equal ranking keys (#1737).
+ *
+ * "ordinal": every entry gets a unique rank equal to its 1-based position in
+ * the full ranking. Entries with equal primary scores are not given shared
+ * ranks. They are ordered by the remaining metrics in the order documented on
+ * compareLeaderboardEntries, then by bettor address ascending. The order is
+ * total, so repeated reads and adjacent pages agree.
+ */
+export const LEADERBOARD_TIE_POLICY = "ordinal" as const;
+export type LeaderboardTiePolicy = typeof LEADERBOARD_TIE_POLICY;
+
 export interface LeaderboardResult {
   period: LeaderboardPeriod;
   sort: LeaderboardSort;
   minBets: number;
   limit: number;
+  /** How equal scores are ranked. See LEADERBOARD_TIE_POLICY. */
+  tiePolicy: LeaderboardTiePolicy;
   generatedAt: Date;
   entries: LeaderboardEntry[];
   nextCursor: string | null;
@@ -330,6 +364,12 @@ export async function getPortfolioSummary(address: string): Promise<PortfolioSum
       activeBets: 0,
       completedBets: 0,
       roi: 0,
+      claims: {
+        claimedBets: 0,
+        claimedAmount: 0n,
+        outstandingBets: 0,
+        outstandingStake: 0n,
+      },
     };
   }
 
@@ -338,6 +378,12 @@ export async function getPortfolioSummary(address: string): Promise<PortfolioSum
   let pendingClaims = 0n;
   let activeBets = 0;
   let completedBets = 0;
+  const claims: PortfolioClaimBreakdown = {
+    claimedBets: 0,
+    claimedAmount: 0n,
+    outstandingBets: 0,
+    outstandingStake: 0n,
+  };
 
   for (const bet of bets) {
     totalStaked += bet.amount;
@@ -360,6 +406,14 @@ export async function getPortfolioSummary(address: string): Promise<PortfolioSum
           // Won but not yet claimed — count as pending
           pendingClaims += bet.amount;
         }
+
+        if (bet.claimed) {
+          claims.claimedBets += 1;
+          claims.claimedAmount += bet.payout ?? 0n;
+        } else {
+          claims.outstandingBets += 1;
+          claims.outstandingStake += bet.amount;
+        }
       }
     } else {
       // Market still active (Open, Locked, Disputed)
@@ -379,6 +433,7 @@ export async function getPortfolioSummary(address: string): Promise<PortfolioSum
     activeBets,
     completedBets,
     roi,
+    claims,
   };
 }
 
@@ -388,7 +443,8 @@ const LEADERBOARD_PERIOD_MS: Record<Exclude<LeaderboardPeriod, "all">, number> =
 };
 
 const LEADERBOARD_CACHE_TTL_SECONDS = 30;
-const LEADERBOARD_CACHE_PREFIX = "leaderboard:v2:";
+// v3: results carry tiePolicy. Bumping the prefix keeps v2 entries from being read back without it.
+const LEADERBOARD_CACHE_PREFIX = "leaderboard:v3:";
 const LEADERBOARD_DEFAULT_LIMIT = 50;
 const LEADERBOARD_MAX_LIMIT = 100;
 export const LEADERBOARD_DEFAULT_MIN_BETS = 3;
@@ -490,6 +546,14 @@ const cmpString = (x: string, y: string): number => (x === y ? 0 : x < y ? -1 : 
 /**
  * Sorts entries by the requested key, then by the remaining metrics, then by
  * bettor address, so every ordering is total and repeatable across requests.
+ *
+ * Secondary keys by sort (all descending, then bettor ascending):
+ *   profit  -> winRate, roi
+ *   roi     -> realisedProfit, winRate
+ *   winRate -> realisedProfit, roi
+ *
+ * This is the tie policy in LEADERBOARD_TIE_POLICY ("ordinal"). Each bettor
+ * appears once in the aggregate, so the bettor address is a unique final key.
  */
 function compareLeaderboardEntries(sort: LeaderboardSort) {
   return (a: Omit<LeaderboardEntry, "rank">, b: Omit<LeaderboardEntry, "rank">): number => {
@@ -623,6 +687,7 @@ export async function getLeaderboard(query: LeaderboardQuery = {}): Promise<Lead
     sort,
     minBets,
     limit,
+    tiePolicy: LEADERBOARD_TIE_POLICY,
     generatedAt: new Date(),
     entries,
     nextCursor: nextOffset < ranked.length ? encodeLeaderboardCursor(nextOffset) : null,
@@ -637,6 +702,36 @@ export async function getLeaderboard(query: LeaderboardQuery = {}): Promise<Lead
   );
 
   return result;
+}
+
+export interface LeaderboardRankResult {
+  period: LeaderboardPeriod;
+  minBets: number;
+  /** How many bettors qualify for ranking in this period. */
+  rankedBettors: number;
+  /** The wallet's ranked entry, or null when it is unranked in this period. */
+  entry: LeaderboardEntry | null;
+}
+
+/**
+ * Finds one wallet's position across every qualifying bettor, not only the
+ * page that the list endpoint returns. Uses the same ranking as
+ * `getLeaderboard` (profit, default minimum bets) so the two never disagree.
+ * Not cached: the result is specific to a single wallet.
+ */
+export async function getLeaderboardRank(
+  bettor: string,
+  period: LeaderboardPeriod = "all"
+): Promise<LeaderboardRankResult> {
+  const minBets = LEADERBOARD_DEFAULT_MIN_BETS;
+  const ranked = rankLeaderboard(await loadLeaderboardAggregates(period, minBets), "profit");
+  const index = ranked.findIndex((entry) => entry.bettor === bettor);
+  return {
+    period,
+    minBets,
+    rankedBettors: ranked.length,
+    entry: index === -1 ? null : { ...ranked[index], rank: index + 1 },
+  };
 }
 
 /**

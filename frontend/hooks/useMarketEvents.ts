@@ -1,9 +1,19 @@
 "use client";
 
-import { useContext, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { fetchMarketStats, type MarketStats } from "@/lib/api";
 import { API_BASE_URL } from "@/lib/config";
 import { ToastContext } from "@/components/ToastProvider";
+
+/**
+ * Health of the live connection:
+ * - `connecting`: first connection attempt in progress
+ * - `live`: the SSE stream is open
+ * - `reconnecting`: the stream dropped; polling while automatic reconnects are retried
+ * - `polling`: SSE is unavailable in this browser; updates come from polling
+ * - `disconnected`: automatic recovery is exhausted or unavailable; call `retry()`
+ */
+export type LiveConnectionStatus = "connecting" | "live" | "reconnecting" | "polling" | "disconnected";
 
 export interface UseMarketEventsResult {
   poolA: bigint | null;
@@ -13,6 +23,11 @@ export interface UseMarketEventsResult {
   status?: string | null;
   isLoading: boolean;
   error: Error | null;
+  connectionStatus: LiveConnectionStatus;
+  /** Number of automatic reconnect attempts made since the last successful connection. */
+  reconnectAttempts: number;
+  /** Tears down the current connection and starts a fresh one with a reset backoff. */
+  retry: () => void;
 }
 
 export interface UseMarketEventsOptions {
@@ -62,6 +77,10 @@ export function sendBrowserNotification(title: string, options?: NotificationOpt
 const POLL_INTERVAL_MS = 4000;
 const SSE_RECONNECT_BASE_MS = 1000;
 const SSE_RECONNECT_MAX_MS = 30000;
+/** Automatic SSE reconnects before giving up and asking the user to retry. */
+export const MAX_SSE_RECONNECT_ATTEMPTS = 5;
+/** Consecutive failed polls (when SSE is unavailable) before giving up. */
+export const MAX_POLL_FAILURES = 3;
 
 function buildMarketEventsUrl(market_id: string): string {
   const base = API_BASE_URL;
@@ -85,6 +104,10 @@ export function useMarketEvents(
   const [stats, setStats] = useState<(MarketStats & { status?: string }) | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
+  const [connectionStatus, setConnectionStatus] = useState<LiveConnectionStatus>("connecting");
+  const [reconnectCount, setReconnectCount] = useState(0);
+  // Bumped by retry() to re-run the connection effect from a clean state.
+  const [retryToken, setRetryToken] = useState(0);
 
   const toastContext = useContext(ToastContext);
   const addToast = toastContext?.addToast;
@@ -96,7 +119,12 @@ export function useMarketEvents(
     let interval: ReturnType<typeof setInterval> | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectAttempts = 0;
+    let pollFailures = 0;
     let usingPolling = false;
+    let sseUnavailable = false;
+
+    setConnectionStatus("connecting");
+    setReconnectCount(0);
 
     const handleStatusTransition = (newStatus: string) => {
       if (!options?.hasPosition) return;
@@ -156,11 +184,18 @@ export function useMarketEvents(
     const poll = async () => {
       try {
         const data = await fetchMarketStats(market_id);
+        pollFailures = 0;
         applyStats(data);
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err : new Error("Unknown error"));
           setIsLoading(false);
+          pollFailures += 1;
+          // Without SSE, polling is the only recovery path; stop once it keeps failing.
+          if (sseUnavailable && pollFailures >= MAX_POLL_FAILURES) {
+            stopPolling();
+            setConnectionStatus("disconnected");
+          }
         }
       }
     };
@@ -182,11 +217,19 @@ export function useMarketEvents(
 
     const scheduleReconnect = () => {
       if (cancelled) return;
+      if (reconnectAttempts >= MAX_SSE_RECONNECT_ATTEMPTS) {
+        // Automatic recovery is exhausted: stop all traffic so the feed doesn't look live.
+        stopPolling();
+        setConnectionStatus("disconnected");
+        return;
+      }
+      setConnectionStatus("reconnecting");
       const delay = Math.min(
         SSE_RECONNECT_BASE_MS * 2 ** reconnectAttempts,
         SSE_RECONNECT_MAX_MS
       );
       reconnectAttempts += 1;
+      setReconnectCount(reconnectAttempts);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         connect();
@@ -196,6 +239,8 @@ export function useMarketEvents(
     const connect = () => {
       if (cancelled) return;
       if (typeof EventSource === "undefined") {
+        sseUnavailable = true;
+        setConnectionStatus("polling");
         startPolling();
         return;
       }
@@ -204,12 +249,17 @@ export function useMarketEvents(
         source = new EventSource(buildMarketEventsUrl(market_id));
       } catch (err) {
         setError(err instanceof Error ? err : new Error("Unknown error"));
+        sseUnavailable = true;
+        setConnectionStatus("polling");
         startPolling();
         return;
       }
 
       source.onopen = () => {
+        if (cancelled) return;
         reconnectAttempts = 0;
+        setReconnectCount(0);
+        setConnectionStatus("live");
         stopPolling();
       };
 
@@ -253,6 +303,8 @@ export function useMarketEvents(
         stop();
       } else {
         reconnectAttempts = 0;
+        pollFailures = 0;
+        setReconnectCount(0);
         start();
       }
     };
@@ -270,7 +322,12 @@ export function useMarketEvents(
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       stop();
     };
-  }, [market_id, options?.hasPosition]);
+  }, [market_id, options?.hasPosition, retryToken]);
+
+  const retry = useCallback(() => {
+    setError(null);
+    setRetryToken((token) => token + 1);
+  }, []);
 
   return {
     poolA: stats ? BigInt(stats.poolA) : null,
@@ -280,5 +337,8 @@ export function useMarketEvents(
     status: stats?.status ?? prevStatusRef.current,
     isLoading,
     error,
+    connectionStatus,
+    reconnectAttempts: reconnectCount,
+    retry,
   };
 }

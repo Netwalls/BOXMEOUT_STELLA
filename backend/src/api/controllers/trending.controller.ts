@@ -19,8 +19,16 @@ export async function getTrendingMarketsHandler(req: Request, res: Response): Pr
 
   const options = trendingService.normaliseTrendingOptions(parsed.data);
   try {
-    const markets = await trendingService.getTrendingMarkets(options);
-    ok(res, markets, { meta: { window: options.window, limit: options.limit } });
+    const snapshot = await trendingService.getTrendingSnapshot(options);
+    // windowStart/windowEnd are the UTC interval used for the volume ranking (#1739).
+    ok(res, snapshot.markets, {
+      meta: {
+        window: options.window,
+        limit: options.limit,
+        windowStart: snapshot.windowStart,
+        windowEnd: snapshot.windowEnd,
+      },
+    });
   } catch (err) {
     logger.error({ err }, "Failed to compute trending markets");
     fail(res, 500, "INTERNAL_ERROR", "Internal server error");
