@@ -27,6 +27,7 @@ import {
   createWebhookHandler,
   deleteWebhookHandler,
   listWebhookDeliveriesHandler,
+  listWebhookPauseStatusHandler,
   listWebhooksHandler,
   updateWebhookHandler,
 } from "../controllers/webhook.controller";
@@ -142,6 +143,8 @@ router.post(
 
 // Outbound webhook endpoints (#1581). Secrets are shown once, on create.
 router.get("/webhooks", listWebhooksHandler);
+// #1748: bounded pause-state view. Registered before "/webhooks/:id" routes.
+router.get("/webhooks/pause-status", listWebhookPauseStatusHandler);
 router.post("/webhooks", oracleWriteLimiter, createWebhookHandler);
 router.patch("/webhooks/:id", oracleWriteLimiter, updateWebhookHandler);
 router.delete("/webhooks/:id", oracleWriteLimiter, deleteWebhookHandler);

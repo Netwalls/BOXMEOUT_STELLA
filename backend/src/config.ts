@@ -94,6 +94,13 @@ const configSchema = z.object({
     .string({ required_error: "JWT_SECRET is required" })
     .min(32, "JWT_SECRET must be at least 32 characters"),
 
+  /**
+   * #1746: Maximum outbound webhook deliveries in flight at once across all
+   * endpoints. A slow receiver holds one slot until its request times out, so
+   * this bounds how much of the worker a slow receiver can occupy.
+   */
+  WEBHOOK_DISPATCH_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(5),
+
   /** B-102: Idle keep-alive socket lifetime on the HTTP server (ms) */
   SERVER_KEEP_ALIVE_TIMEOUT_MS: z.coerce.number().int().positive().default(5_000),
 

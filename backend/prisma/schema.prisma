@@ -301,6 +301,10 @@ model WebhookEndpoint {
   secret     String
   eventTypes String[]
   active     Boolean           @default(true)
+  /// #1748: set when `active` is switched off; cleared when re-enabled.
+  pausedAt    DateTime?
+  /// #1748: optional operator-supplied reason for the pause (max 200 chars).
+  pauseReason String?
   createdAt  DateTime          @default(now())
   updatedAt  DateTime          @updatedAt
   deliveries WebhookDelivery[]
@@ -325,6 +329,11 @@ model WebhookDelivery {
   attempts       Int                   @default(0)
   responseStatus Int?
   lastError      String?
+  /// #1745 (B-192): sanitized category of the most recent failed attempt
+  /// (cleared on success). Raw `lastError` text is not exposed to owners.
+  failureCategory String?
+  /// #1745 (B-192): time of the most recent delivery attempt.
+  lastAttemptAt  DateTime?
   createdAt      DateTime              @default(now())
   deliveredAt    DateTime?
 
