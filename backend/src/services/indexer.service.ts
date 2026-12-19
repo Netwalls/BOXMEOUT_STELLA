@@ -409,6 +409,17 @@ async function handleEvent(event: SorobanEvent, tx: PrismaClient): Promise<void>
     case "MarketCancelled":
     case "MarketLocked":
       await marketService.handleMarketStatusChange(canonicalType, event.body, tx);
+      if (canonicalType === "MarketResolved") {
+        // B-204 (#1757): settlement end-to-end correlation. The same txHash
+        // was logged with stage "chain_confirmed" by the oracle submission
+        // worker (resolution.service.ts), so joining on txHash links
+        // submission -> chain confirmation -> this indexing step. No
+        // provider credentials are logged here.
+        logger.info(
+          { txHash: event.txHash, marketId: extractMarketId(event.body), stage: "indexed" },
+          "settlement operation indexed"
+        );
+      }
       break;
     case "WinningsClaimed":
       await markBetClaimed(event.body, tx);

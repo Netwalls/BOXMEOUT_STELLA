@@ -3,6 +3,10 @@
 
 generator client {
   provider        = "prisma-client-js"
+  // B-198 (#1751): exposes client.$metrics.json(), used by db.ts to report
+  // connection pool saturation (open/busy/idle/queued counts only — no
+  // query text or bound parameters) without logging query data.
+  previewFeatures = ["metrics"]
 }
 
 datasource db {
@@ -42,12 +46,16 @@ model Category {
   name      String
   slug      String    @unique
   iconUrl   String?
+  // B-199 (#1752): explicit admin-defined display order. Defaults to 0 so
+  // existing rows sort stably by (order, id) until an admin reorders them.
+  order     Int       @default(0)
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
   deletedAt DateTime?
   markets   Market[]
 
   @@index([deletedAt])
+  @@index([order])
 }
 
 model Market {
@@ -99,6 +107,8 @@ model Fighter {
   id          String   @id @default(uuid())
   slug        String   @unique
   name        String
+  /// Alternate names/nicknames a fighter may be searched under (bounded list, canonical `name` stays the display name).
+  aliases     String[] @default([])
   record      String   @default("")
   nationality String   @default("")
   weightClass String

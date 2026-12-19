@@ -104,6 +104,31 @@ The environment variable names and header names are consistent across code and c
 
 ---
 
+## Recoverable errors (B-202)
+
+Every non-2xx response uses the `{ error: { code, message, details?, requestId? } }` envelope
+(`Error` schema, `backend/src/api/response.ts`). The codes below are recoverable — a client can
+retry or resubmit without human intervention — and have worked examples in
+`backend/src/api/openapi.json` under `components.examples` (`ValidationErrorExample`,
+`InvalidStateExample`, `RateLimitedExample`, `ServiceUnavailableExample`):
+
+| Code | Status | Recovery |
+| ---- | ------ | -------- |
+| `VALIDATION_ERROR` | 400 | Fix the field(s) in `error.details` and resubmit immediately. |
+| `INVALID_STATE` | 409 | The resource (e.g. a market) changed state — refetch it and stop retrying the same write. |
+| `RATE_LIMITED` | 429 | Wait `Retry-After` seconds (also in `error.details.retryAfter`), then retry the identical request. |
+| `SERVICE_UNAVAILABLE` / `RATE_LIMIT_UNAVAILABLE` | 503 | Transient outage of the API or a dependency (e.g. Redis). Retry with backoff; honor `Retry-After` if present. |
+
+Example `RATE_LIMITED` response:
+
+```json
+{ "error": { "code": "RATE_LIMITED", "message": "Too many requests", "details": { "retryAfter": 60 }, "requestId": "req_3a8d5f12c7" } }
+```
+
+with header `Retry-After: 60`.
+
+---
+
 ## Pagination
 
 Every list endpoint follows one of two rules. Pick the rule by the shape of the data:
@@ -464,6 +489,8 @@ Platform-wide totals: `totalVolume` (sum of market pools), `totalPaidOut` (sum o
 | Method | Path | Description |
 | ------ | ---- | ----------- |
 | GET | `/api/leaderboard` | Top bettors ranked by realised profit. Query: `period=7d\|30d\|all` (default `all`, invalid values return `400`), `limit?` (max 100). Returns an array of entries. |
+
+| GET | `/api/leaderboard/rank/:address` | One wallet's rank among qualifying bettors (not limited to the displayed page). Query: `period=7d\|30d\|all` (default `all`). Returns `{ data: { period, minBets, rankedBettors, entry } }`; `entry` is `null` when unranked. Per-wallet, sent with `Cache-Control: private, no-store`. |
 
 `GET /api/bets/leaderboard` is a deprecated alias that still responds, with a `Deprecation` header pointing to `/api/leaderboard`. Remove callers before it is dropped.
 

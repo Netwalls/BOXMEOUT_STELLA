@@ -639,6 +639,36 @@ export async function getLeaderboard(query: LeaderboardQuery = {}): Promise<Lead
   return result;
 }
 
+export interface LeaderboardRankResult {
+  period: LeaderboardPeriod;
+  minBets: number;
+  /** How many bettors qualify for ranking in this period. */
+  rankedBettors: number;
+  /** The wallet's ranked entry, or null when it is unranked in this period. */
+  entry: LeaderboardEntry | null;
+}
+
+/**
+ * Finds one wallet's position across every qualifying bettor, not only the
+ * page that the list endpoint returns. Uses the same ranking as
+ * `getLeaderboard` (profit, default minimum bets) so the two never disagree.
+ * Not cached: the result is specific to a single wallet.
+ */
+export async function getLeaderboardRank(
+  bettor: string,
+  period: LeaderboardPeriod = "all"
+): Promise<LeaderboardRankResult> {
+  const minBets = LEADERBOARD_DEFAULT_MIN_BETS;
+  const ranked = rankLeaderboard(await loadLeaderboardAggregates(period, minBets), "profit");
+  const index = ranked.findIndex((entry) => entry.bettor === bettor);
+  return {
+    period,
+    minBets,
+    rankedBettors: ranked.length,
+    entry: index === -1 ? null : { ...ranked[index], rank: index + 1 },
+  };
+}
+
 /**
  * Removes every cached leaderboard page. Useful for tests and after settlement events.
  */

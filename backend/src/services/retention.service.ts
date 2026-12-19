@@ -15,6 +15,7 @@ import { config } from "../config";
 import { logger } from "../logger";
 import { retentionRowsPruned } from "../metrics";
 import { pruneAuditLogs, pruneEventLogs } from "./audit.service";
+import { trackWorker } from "../lib/worker-registry";
 
 export const RETENTION_QUEUE = "data-retention";
 const RETENTION_JOB = "prune-expired-rows";
@@ -87,6 +88,8 @@ export async function startRetentionService(): Promise<void> {
   worker.on("failed", (job, err) => {
     logger.error({ err, jobId: job?.id }, "retention job failed");
   });
+  // B-163: report this worker's lifecycle to GET /ready.
+  trackWorker("retention", worker);
 
   await queue.add(
     RETENTION_JOB,
