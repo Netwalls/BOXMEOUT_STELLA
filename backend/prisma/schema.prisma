@@ -3,6 +3,10 @@
 
 generator client {
   provider        = "prisma-client-js"
+  // B-198 (#1751): exposes client.$metrics.json(), used by db.ts to report
+  // connection pool saturation (open/busy/idle/queued counts only — no
+  // query text or bound parameters) without logging query data.
+  previewFeatures = ["metrics"]
 }
 
 datasource db {
@@ -42,12 +46,16 @@ model Category {
   name      String
   slug      String    @unique
   iconUrl   String?
+  // B-199 (#1752): explicit admin-defined display order. Defaults to 0 so
+  // existing rows sort stably by (order, id) until an admin reorders them.
+  order     Int       @default(0)
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
   deletedAt DateTime?
   markets   Market[]
 
   @@index([deletedAt])
+  @@index([order])
 }
 
 model Market {
@@ -88,6 +96,7 @@ model Market {
   watchedBy       WatchedMarket[]
   oracleResult    OracleResult?
   oracleReports   OracleReport[]
+  resolutionJobEvents ResolutionJobEvent[]
   /// @db.Unsupported("tsvector")
   tsVector        Unsupported("tsvector")?
 
@@ -101,6 +110,8 @@ model Fighter {
   id          String   @id @default(uuid())
   slug        String   @unique
   name        String
+  /// Alternate names/nicknames a fighter may be searched under (bounded list, canonical `name` stays the display name).
+  aliases     String[] @default([])
   record      String   @default("")
   nationality String   @default("")
   weightClass String
@@ -153,6 +164,13 @@ model OracleResult {
   source      String
   reportedAt  DateTime @default(now())
   confirmed   Boolean  @default(false)
+  // B-180 (#1733): provider update timestamp of the candidate. Null when the
+  // provider sent no update metadata; such a candidate is never replaced.
+  providerReportedAt DateTime?
+  // B-182 (#1735): quorum policy in force when this decision was confirmed.
+  // Null for decisions recorded before snapshots existed.
+  quorumThreshold       Int?
+  quorumAgreeingReports Int?
 }
 
 // B-143 (#1579): every individual oracle report. OracleResult stays the single
@@ -257,6 +275,24 @@ model EventLog {
   @@index([processedAt])
 }
 
+/// #1723 B-170: events whose schema version is newer than the decoder supports.
+/// Bounded: the oldest rows are evicted beyond QUARANTINE_MAX_ROWS (see indexer.service).
+/// Replay dedupe: one row per (txHash, eventType); later sightings do not overwrite it.
+model QuarantinedEvent {
+  id               Int      @id @default(autoincrement())
+  txHash           String
+  eventType        String
+  contractId       String
+  ledger           Int
+  schemaVersion    Int
+  supportedVersion Int
+  body             Json
+  quarantinedAt    DateTime @default(now())
+
+  @@unique([txHash, eventType])
+  @@index([quarantinedAt])
+}
+
 /// #1581: admin-managed outbound webhook endpoints for market events.
 model WebhookEndpoint {
   id         String            @id @default(uuid())
@@ -294,4 +330,26 @@ model WebhookDelivery {
 
   @@unique([endpointId, eventId])
   @@index([status])
+}
+
+/// B-175 (#1728): state transitions of the resolve_market submission job.
+enum ResolutionJobState {
+  Queued
+  Submitted
+  Failed
+  Retried
+}
+
+/// B-175 (#1728): append-only lifecycle history for a market's resolution job.
+/// `reason` holds a short sanitised code only, never raw provider/RPC errors.
+model ResolutionJobEvent {
+  id         Int                @id @default(autoincrement())
+  marketId   String
+  market     Market             @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  state      ResolutionJobState
+  attempt    Int                @default(0)
+  reason     String?
+  occurredAt DateTime           @default(now())
+
+  @@index([marketId, id])
 }

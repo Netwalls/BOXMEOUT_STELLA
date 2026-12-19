@@ -115,6 +115,93 @@ jobs:
           path: backend/coverage/lcov.info
           if-no-files-found: warn
 
+  # #1750 B-197: migrating an empty database (the `build` job above) never
+  # exercises backfills or FKs against pre-existing rows. This job seeds a
+  # production-like snapshot on top of the migrations already on `main`,
+  # then applies this branch's new migrations on top of that non-empty data
+  # and checks a handful of invariants that only a populated DB can break.
+  migration-snapshot:
+    name: Migrate production-like snapshot
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: boxmeout
+          POSTGRES_PASSWORD: boxmeout
+          POSTGRES_DB: boxmeout_snapshot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U boxmeout"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://boxmeout:boxmeout@localhost:5432/boxmeout_snapshot
+      NODE_ENV: test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Set aside migrations new on this branch
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/pending-migrations
+          BASE_REF="origin/${{ github.event.pull_request.base.ref || 'main' }}"
+          if git rev-parse --verify "$BASE_REF" >/dev/null 2>&1; then
+            NEW_DIRS=$(git diff --diff-filter=A --name-only "$BASE_REF"...HEAD -- prisma/migrations \
+              | awk -F/ '{print $3}' | sort -u)
+          else
+            NEW_DIRS=""
+          fi
+          # Fallback so this job is still meaningful on branches that don't
+          # add a migration (e.g. main itself): hold back the newest one.
+          if [ -z "$NEW_DIRS" ]; then
+            NEW_DIRS=$(ls prisma/migrations | grep -v migration_lock.toml | sort | tail -1)
+          fi
+          echo "Holding back migrations: $NEW_DIRS"
+          for d in $NEW_DIRS; do
+            mv "prisma/migrations/$d" "/tmp/pending-migrations/$d"
+          done
+
+      - name: Apply base migrations (pre-existing history)
+        run: npx prisma migrate deploy
+
+      - name: Seed a production-like data snapshot
+        run: npx ts-node --transpile-only prisma/seed.ts --profile=medium
+
+      - name: Restore and apply this branch's new migrations
+        run: |
+          set -euo pipefail
+          for d in /tmp/pending-migrations/*; do
+            [ -e "$d" ] || continue
+            mv "$d" "prisma/migrations/$(basename "$d")"
+          done
+          npx prisma migrate deploy
+
+      - name: Verify invariants on the migrated snapshot
+        run: npx ts-node --transpile-only scripts/check-migration-invariants.ts
+
   # #1586 B-150: fail on high or critical advisories in production dependencies
   # that are not on backend/audit-allowlist.json, then publish a CycloneDX SBOM.
   dependency-audit:

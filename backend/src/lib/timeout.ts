@@ -75,7 +75,7 @@ export function requestTimeoutMiddleware(timeoutMs: number) {
 
       logger.warn(
         { method: req.method, path: req.path, timeoutMs, requestId },
-        "request timed out",
+        "request timed out"
       );
 
       res.status(503).json({ error: "Request timed out", code: "REQUEST_TIMEOUT", requestId });
@@ -94,4 +94,30 @@ export function requestTimeoutMiddleware(timeoutMs: number) {
 
     next();
   };
+}
+
+// ─── Shutdown deadlines (B-164) ───────────────────────────────────────────────
+
+export interface ShutdownDeadlines {
+  /** Hard upper bound for the whole shutdown sequence; the process exits 1 after it. */
+  totalMs: number;
+  /** How long in-flight HTTP requests get to finish before their sockets are destroyed. */
+  drainMs: number;
+}
+
+function parseMs(raw: string | undefined, fallback: number): number {
+  const parsed = parseInt(raw ?? "", 10);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+/**
+ * Reads SHUTDOWN_TIMEOUT_MS (default 10000) and SHUTDOWN_DRAIN_TIMEOUT_MS
+ * (default 5000). The drain deadline is capped below the total so dependencies
+ * still get time to close after the HTTP drain gives up.
+ */
+export function shutdownDeadlines(env: NodeJS.ProcessEnv = process.env): ShutdownDeadlines {
+  const totalMs = parseMs(env.SHUTDOWN_TIMEOUT_MS, 10_000);
+  const requestedDrainMs = parseMs(env.SHUTDOWN_DRAIN_TIMEOUT_MS, 5_000);
+  const drainMs = Math.min(requestedDrainMs, Math.floor(totalMs * 0.8));
+  return { totalMs, drainMs };
 }

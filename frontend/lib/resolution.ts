@@ -8,12 +8,7 @@ export const DISPUTE_WINDOW_MS = 24 * 60 * 60 * 1000;
  * `dispute-window` means resolved but winnings are not yet claimable.
  */
 export type ResolutionStage =
-  | "open"
-  | "locked"
-  | "dispute-window"
-  | "finalized"
-  | "disputed"
-  | "cancelled";
+  "open" | "locked" | "dispute-window" | "finalized" | "disputed" | "cancelled";
 
 /**
  * The API does not always send `resolvedAt`; without it the market's scheduled
@@ -23,7 +18,9 @@ export function getResolvedAtMs(market: Pick<Market, "resolvedAt" | "scheduledAt
   return new Date(market.resolvedAt ?? market.scheduledAt).getTime();
 }
 
-export function getDisputeWindowEndsAtMs(market: Pick<Market, "resolvedAt" | "scheduledAt">): number {
+export function getDisputeWindowEndsAtMs(
+  market: Pick<Market, "resolvedAt" | "scheduledAt">
+): number {
   return getResolvedAtMs(market) + DISPUTE_WINDOW_MS;
 }
 
@@ -43,6 +40,55 @@ export function getResolutionStage(
     case "Resolved":
       return now < getDisputeWindowEndsAtMs(market) ? "dispute-window" : "finalized";
   }
+}
+
+export type DisputeBlockReason = "not-resolved" | "window-closed" | "no-wallet" | "no-bets";
+
+export interface DisputeEligibility {
+  eligible: boolean;
+  /** Which requirement is unmet, or null when eligible. */
+  reason: DisputeBlockReason | null;
+  /** Plain-language explanation for the unmet requirement, or null when eligible. */
+  message: string | null;
+  windowEndsAtMs: number;
+}
+
+/**
+ * Checks each dispute requirement in order and reports the first unmet one, so
+ * the UI can say exactly why a dispute cannot be filed.
+ */
+export function getDisputeEligibility(
+  market: Pick<Market, "status" | "resolvedAt" | "scheduledAt">,
+  input: { hasWallet: boolean; userBetCount: number; now?: number }
+): DisputeEligibility {
+  const now = input.now ?? Date.now();
+  const windowEndsAtMs = getDisputeWindowEndsAtMs(market);
+  const block = (reason: DisputeBlockReason, message: string): DisputeEligibility => ({
+    eligible: false,
+    reason,
+    message,
+    windowEndsAtMs,
+  });
+
+  if (market.status !== "Resolved") {
+    return block("not-resolved", "Disputes open once the result has been recorded.");
+  }
+  if (now >= windowEndsAtMs) {
+    const closedOn = new Date(windowEndsAtMs).toLocaleString("en-US", {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    return block("window-closed", `The 24-hour dispute window closed on ${closedOn}.`);
+  }
+  if (!input.hasWallet) {
+    return block("no-wallet", "Connect your wallet to dispute this result.");
+  }
+  if (input.userBetCount === 0) {
+    return block("no-bets", "Only people who bet in this market can dispute its result.");
+  }
+  return { eligible: true, reason: null, message: null, windowEndsAtMs };
 }
 
 /**

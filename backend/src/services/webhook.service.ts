@@ -31,6 +31,7 @@ import { Queue, Worker, Job, UnrecoverableError } from "bullmq";
 import { db } from "../db";
 import { logger } from "../logger";
 import { webhookDeliveriesTotal } from "../metrics";
+import { trackWorker } from "../lib/worker-registry";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -476,6 +477,8 @@ export function startWebhookWorker(): void {
   worker.on("failed", (job, err) => {
     logger.warn({ err, deliveryId: job?.data?.deliveryId }, "webhook delivery attempt failed");
   });
+  // B-163: report this worker's lifecycle to GET /ready.
+  trackWorker("webhook", worker);
 }
 
 export async function stopWebhookWorker(): Promise<void> {
