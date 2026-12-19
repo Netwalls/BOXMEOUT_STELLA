@@ -19,8 +19,6 @@
 
 import { Router } from "express";
 import client, { Registry } from "prom-client";
-import type { Queue } from "bullmq";
-import { db } from "./db";
 
 // ─── Registry & default metrics ───────────────────────────────────────────────
 
@@ -142,10 +140,7 @@ export const sorobanRpcRetries = new client.Counter({
 /**
  * Runs a Soroban RPC call and records its duration, whether it succeeds or throws.
  */
-export async function observeSorobanRpc<T>(
-  method: string,
-  call: () => Promise<T>
-): Promise<T> {
+export async function observeSorobanRpc<T>(method: string, call: () => Promise<T>): Promise<T> {
   const endTimer = sorobanRpcRequestSeconds.startTimer({ method });
   try {
     return await call();
@@ -265,6 +260,51 @@ export const webhookDeliveriesTotal = new client.Counter({
   name: "webhook_deliveries_total",
   help: "Outbound webhook deliveries that reached a terminal state",
   labelNames: ["status"],
+  registers: [metricsRegistry],
+});
+
+// ─── Live market streams (B-165 / B-167) ──────────────────────────────────────
+
+/** Open SSE market streams on this instance. Returns to 0 after shutdown. */
+export const sseConnections = new client.Gauge({
+  name: "sse_connections",
+  help: "Open Server-Sent Events market streams on this instance",
+  registers: [metricsRegistry],
+});
+
+/**
+ * B-167: Market events published on the local bus, by event type. The type set
+ * is fixed (MarketEventType), so the label stays low-cardinality.
+ */
+export const marketEventsPublishedTotal = new client.Counter({
+  name: "market_events_published_total",
+  help: "Market realtime events published, by event type",
+  labelNames: ["type"] as const,
+  registers: [metricsRegistry],
+});
+
+/**
+ * B-167: Realtime market updates that did not reach a subscriber, by reason:
+ *   - subscriber_disconnected: the stream had already closed when the event arrived
+ *   - publish_failed:          a listener threw, or the Redis fan-out publish failed
+ *   - local_limit:             suppressed by a per-stream buffer limit
+ *
+ * Labels are deliberately limited to `reason`: wallet addresses and market ids
+ * must never be used as labels (unbounded cardinality).
+ */
+export const marketEventsDroppedTotal = new client.Counter({
+  name: "market_events_dropped_total",
+  help: "Realtime market updates dropped before delivery, by reason",
+  labelNames: ["reason"] as const,
+  registers: [metricsRegistry],
+});
+
+// ─── Graceful shutdown (B-164) ────────────────────────────────────────────────
+
+/** HTTP requests currently being handled (excluding long-lived SSE streams). */
+export const httpInFlightRequests = new client.Gauge({
+  name: "http_in_flight_requests",
+  help: "HTTP requests currently in flight, excluding SSE streams",
   registers: [metricsRegistry],
 });
 

@@ -12,6 +12,9 @@
  * Each check runs with an individual timeout (5 s by default) so a hung
  * dependency does not stall the entire probe indefinitely.
  *
+ * B-164: while the instance is shutting down it answers 503
+ * { status: "shutting_down" } without running the dependency checks.
+ *
  * B-160: the response also includes `maintenance`, the current read-only mode
  * state. Maintenance does not make the service "not ready", since reads still work.
  *
@@ -41,7 +44,6 @@ import type { Request, Response } from "express";
 import Redis from "ioredis";
 import { db } from "../../db";
 import { getRpcServer } from "../../lib/soroban";
-import { getMaintenanceState } from "../../services/maintenance.service";
 import { ok } from "../response";
 import { redisErrorsTotal } from "../../metrics";
 import { getWorkerReadiness, type WorkerReadiness } from "../../lib/worker-registry";
@@ -127,10 +129,7 @@ async function checkIndexer(): Promise<DependencyResult> {
   try {
     const server = getRpcServer();
     const [state, latest] = await withTimeout(
-      Promise.all([
-        db.indexerState.findUnique({ where: { id: 1 } }),
-        server.getLatestLedger(),
-      ]),
+      Promise.all([db.indexerState.findUnique({ where: { id: 1 } }), server.getLatestLedger()]),
       CHECK_TIMEOUT_MS,
       "indexer"
     );
@@ -172,6 +171,13 @@ function errorMessage(err: unknown): string {
  * GET /ready
  */
 export async function readinessHandler(req: Request, res: Response): Promise<void> {
+  // B-164: once shutdown begins, report not ready without probing dependencies
+  // so the load balancer takes this instance out of rotation immediately.
+  if (isShuttingDown()) {
+    ok(res, { status: "shutting_down" }, { status: 503 });
+    return;
+  }
+
   const [dbResult, redisResult, rpcResult, indexerResult] = await Promise.all([
     checkDb(),
     checkRedis(),
