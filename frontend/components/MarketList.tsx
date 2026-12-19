@@ -1,17 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Market, MarketStatus } from "@/lib/api";
-import {
-  clearMarketListScroll,
-  readMarketListScroll,
-  saveMarketListScroll,
-} from "@/lib/scrollRestoration";
+import { TIME_ZONE_MODES, TIME_ZONE_MODE_LABELS, TimeZoneMode } from "@/lib/eventTime";
 import MarketCard from "./MarketCard";
 import { LoadingSkeleton } from "./LoadingSkeleton";
-import { MarketComparison } from "./MarketComparison";
+import { UpcomingSchedule } from "./UpcomingSchedule";
 
-/** #1683 — at most this many markets can be compared at once. */
-export const MAX_COMPARE = 2;
+export type MarketListView = "cards" | "schedule";
+
+const VIEW_LABELS: Record<MarketListView, string> = {
+  cards: "Cards",
+  schedule: "Upcoming schedule",
+};
 
 export interface MarketListProps {
   markets: Market[];
@@ -24,12 +24,10 @@ export interface MarketListProps {
   isLoadingMore?: boolean;
   /** Called when the bottom sentinel enters the viewport */
   onLoadMore?: () => void;
-  /**
-   * #1680 — identifies the active filter set. When given, the scroll position
-   * is saved on navigating into a market and restored on return to the same
-   * filter set. Omit to disable scroll restoration.
-   */
-  scrollKey?: string;
+  /** True when only watchlisted markets are shown (F-201) */
+  watchlistActive?: boolean;
+  /** Clears the watchlist filter, keeping any other active filter */
+  onClearWatchlist?: () => void;
 }
 
 const EMPTY_STATE_MESSAGES: Record<MarketStatus, string> = {
@@ -55,60 +53,18 @@ export function MarketList({
   hasMore = false,
   isLoadingMore = false,
   onLoadMore,
-  scrollKey,
+  watchlistActive = false,
+  onClearWatchlist,
 }: MarketListProps): JSX.Element {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const restoredFor = useRef<string | null>(null);
-  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [localTzMode, setLocalTzMode] = useState<TimeZoneMode>("local");
+  const [view, setView] = useState<MarketListView>(defaultView);
+  const tzMode = timeZoneMode ?? localTzMode;
 
-  // Apply filter client-side when provided
-  const filtered = filter ? markets.filter((m) => m.status === filter) : markets;
-  const visibleIds = filtered.map((m) => m.id).join("|");
-  const hasResults = !isLoading && filtered.length > 0;
-
-  // #1683 — drop compared markets that are no longer listed (e.g. new filters).
-  useEffect(() => {
-    const visible = new Set(visibleIds ? visibleIds.split("|") : []);
-    setCompareIds((prev) => {
-      const next = prev.filter((id) => visible.has(id));
-      return next.length === prev.length ? prev : next;
-    });
-  }, [visibleIds]);
-
-  const toggleCompare = useCallback((m: Market) => {
-    setCompareIds((prev) => {
-      if (prev.includes(m.id)) return prev.filter((id) => id !== m.id);
-      if (prev.length >= MAX_COMPARE) return prev; // limit reached — no-op
-      return [...prev, m.id];
-    });
-  }, []);
-
-  // #1680 — remember the scroll position when leaving for a market page. A
-  // capturing listener sees clicks (and Enter on links) before navigation.
-  useEffect(() => {
-    const node = rootRef.current;
-    if (!node || !scrollKey) return;
-    const onClick = (e: MouseEvent) => {
-      const target = e.target as Element | null;
-      if (target?.closest?.('a[href^="/markets/"]')) {
-        saveMarketListScroll(scrollKey, window.scrollY);
-      }
-    };
-    node.addEventListener("click", onClick, true);
-    return () => node.removeEventListener("click", onClick, true);
-  }, [scrollKey, hasResults]);
-
-  // #1680 — once results for this filter set are rendered, jump back to the
-  // saved position (once), then forget it so a fresh visit starts at the top.
-  useEffect(() => {
-    if (!scrollKey || !hasResults || restoredFor.current === scrollKey) return;
-    restoredFor.current = scrollKey;
-    const y = readMarketListScroll(scrollKey);
-    if (y === null) return;
-    clearMarketListScroll(scrollKey);
-    window.scrollTo({ top: y, left: 0, behavior: "auto" });
-  }, [scrollKey, hasResults]);
+  function changeTzMode(mode: TimeZoneMode) {
+    if (timeZoneMode === undefined) setLocalTzMode(mode);
+    onTimeZoneModeChange?.(mode);
+  }
 
   // Load the next page when the bottom sentinel scrolls into view.
   useEffect(() => {
@@ -133,6 +89,34 @@ export function MarketList({
   // Show skeleton cards while fetching
   if (isLoading) {
     return <LoadingSkeleton variant="card" count={6} />;
+  }
+
+  // Apply filter client-side when provided
+  const filtered = filter ? markets.filter((m) => m.status === filter) : markets;
+
+  // Empty watchlist — explain why and offer a way back to the full list (F-201)
+  if (filtered.length === 0 && watchlistActive) {
+    return (
+      <div className="text-center py-16 text-gray-500" data-testid="watchlist-empty">
+        <p className="text-4xl mb-3" aria-hidden="true">★</p>
+        <p className="text-lg font-medium text-gray-300 mb-1">No watched markets to show.</p>
+        <p className="mb-6 text-sm">
+          {filter
+            ? `None of the markets you follow match the ${filter.toLowerCase()} filter. `
+            : "You are not following any markets yet. "}
+          Follow a market with its star to keep it here.
+        </p>
+        {onClearWatchlist && (
+          <button
+            type="button"
+            onClick={onClearWatchlist}
+            className="inline-flex items-center px-4 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-black text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          >
+            Browse all markets
+          </button>
+        )}
+      </div>
+    );
   }
 
   // Empty state — message and icon vary by active filter
@@ -191,12 +175,26 @@ export function MarketList({
             key={m.id}
             market={m}
             showOdds={m.status === "Open"}
-            onToggleCompare={toggleCompare}
-            compareSelected={compareIds.includes(m.id)}
-            compareLimitReached={limitReached}
+            isWatched={watchlist?.includes(m.id)}
+            onToggleWatch={onToggleWatch}
           />
         ))}
       </div>
+
+      {view === "schedule" ? (
+        <UpcomingSchedule markets={filtered} timeZoneMode={tzMode} now={now} />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {filtered.map((m) => (
+            <MarketCard
+              key={m.id}
+              market={m}
+              showOdds={m.status === "Open"}
+              timeZoneMode={tzMode}
+            />
+          ))}
+        </div>
+      )}
 
       {/* Infinite-scroll sentinel + bottom loading indicator */}
       <div ref={sentinelRef} className="flex justify-center py-6" aria-live="polite">

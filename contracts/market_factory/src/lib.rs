@@ -5,7 +5,10 @@
 //! ============================================================
 use soroban_sdk::{contract, contractimpl, xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol, Vec};
 
+mod types;
+
 use shared::{errors::ContractError, events, types::{MarketInfo, ProtocolConfig}};
+use types::WasmHashChange;
 
 // Storage keys for persistent state
 const ADMIN: &str = "ADMIN";
@@ -19,10 +22,16 @@ const CONFIG_KEY: &str = "CONFIG";
 // Format: ("MARKET_BY_IDX", index) -> market_id
 const PENDING_ADMIN: &str = "PENDING_ADMIN";
 const ORACLE_WHITELIST: &str = "ORACLE_WL";
+// #1763: explicit reason recorded whenever the factory is paused
+const PAUSE_REASON: &str = "PAUSE_REASON";
 
 // Helper functions for per-market keys (#1191)
 fn market_key(market_id: &Bytes) -> (&'static str, Bytes) {
     ("MARKET", market_id.clone())
+}
+
+fn market_wasm_key(market_id: &Bytes) -> (&'static str, Bytes) {
+    ("MARKET_WASM", market_id.clone())
 }
 
 fn market_by_index_key(index: u64) -> (&'static str, u64) {
@@ -106,11 +115,60 @@ impl MarketFactory {
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), ContractError> {
         Self::require_admin(&env, &admin)?;
+
+        let old_wasm_hash: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&MARKET_WASM_HASH)
+            .ok_or(ContractError::NotInitialized)?;
+
         env.storage()
             .persistent()
             .set(&MARKET_WASM_HASH, &new_wasm_hash);
+
+        // C-165: Record this change in a bounded history so integrators can
+        // trace which deployable market code was selected over time.
+        Self::push_wasm_hash_history(&env, old_wasm_hash, new_wasm_hash.clone());
+
         events::emit_contract_upgraded(&env, new_wasm_hash);
         Ok(())
+    }
+
+    /// Appends a `WasmHashChange` entry to the bounded history, dropping the
+    /// oldest entry once `MAX_WASM_HASH_HISTORY` is exceeded (C-165).
+    fn push_wasm_hash_history(env: &Env, old_hash: BytesN<32>, new_hash: BytesN<32>) {
+        let mut history: Vec<WasmHashChange> = env
+            .storage()
+            .persistent()
+            .get(&WASM_HASH_HISTORY)
+            .unwrap_or(Vec::new(env));
+
+        history.push_back(WasmHashChange {
+            old_hash,
+            new_hash,
+            ledger: env.ledger().sequence(),
+            timestamp: env.ledger().timestamp(),
+        });
+
+        while history.len() > MAX_WASM_HASH_HISTORY {
+            history.remove(0);
+        }
+
+        env.storage().persistent().set(&WASM_HASH_HISTORY, &history);
+    }
+
+    /// Returns the bounded history of Market wasm hash changes made via
+    /// `upgrade_market_wasm`, oldest first, capped at the most recent
+    /// `MAX_WASM_HASH_HISTORY` entries (C-165).
+    ///
+    /// Does not include the hash set at `initialize` time (there is no
+    /// "change" to record then); call `get_market_wasm_hash` for the
+    /// current value.
+    pub fn get_wasm_hash_history(env: Env) -> Vec<WasmHashChange> {
+        env.storage()
+            .persistent()
+            .get(&WASM_HASH_HISTORY)
+            .unwrap_or(Vec::new(&env))
     }
 
     /// Returns the crate version this factory contract was built from (C-122).
@@ -149,6 +207,27 @@ impl MarketFactory {
     }
 
     /// Returns the stored protocol configuration.
+    ///
+    /// #1762: Configuration propagation to existing markets.
+    /// `ProtocolConfig` (fee bp, min/max bet, dispute window, bet token,
+    /// fee collector) is only ever written here during `initialize` — there
+    /// is currently no admin entrypoint that mutates `CONFIG_KEY` after
+    /// init. Each call to `create_market` reads this stored config and
+    /// copies the relevant fields (fee bp, fee collector, dispute window,
+    /// bet token) into the new Market contract's own `initialize` call as
+    /// plain constructor arguments. From that point on the values live
+    /// inside the deployed Market's own storage, independent of the
+    /// factory's `CONFIG_KEY`.
+    ///
+    /// Practical effect: since there is no live config setter, factory
+    /// config cannot currently change post-init, so no propagation gap
+    /// exists in practice. If a future admin-facing config setter is added
+    /// here, it will NOT automatically affect already-deployed markets —
+    /// each Market snapshots its config at creation time and would need an
+    /// explicit per-market update call (if one exists) to pick up new
+    /// values. `upgrade_market_wasm` is similarly forward-only: it swaps
+    /// the wasm hash used for markets deployed *after* the call and never
+    /// touches already-running Market instances (see its own doc comment).
     fn get_config_internal(env: &Env) -> Result<ProtocolConfig, ContractError> {
         env.storage()
             .persistent()
@@ -277,6 +356,15 @@ impl MarketFactory {
             .persistent()
             .set(&(key_prefix, key_suffix), &info.clone());
 
+        // C-166: Record the wasm hash this market was actually deployed
+        // with, alongside the registration record. The factory's wasm hash
+        // can change after this market exists (`upgrade_market_wasm`), so
+        // this per-market record stays fixed at the creation-time value.
+        let (wasm_key_prefix, wasm_key_suffix) = market_wasm_key(&market_id);
+        env.storage()
+            .persistent()
+            .set(&(wasm_key_prefix, wasm_key_suffix), &wasm_hash);
+
         // #1191: Store market_id by index for pagination
         let (idx_prefix, idx_suffix) = market_by_index_key(count);
         env.storage()
@@ -299,6 +387,23 @@ impl MarketFactory {
         env.storage()
             .persistent()
             .get(&(key_prefix, key_suffix))
+    }
+
+    /// Returns the Market wasm hash that `market_id` was deployed with at
+    /// creation time (C-166).
+    ///
+    /// This is additive and independent of `get_market_wasm_hash`, which
+    /// reflects the factory's *current* wasm hash for *new* deployments and
+    /// can change via `upgrade_market_wasm` after this market was created.
+    ///
+    /// Returns `None` if `market_id` does not exist, or if it was created
+    /// before this per-market record was introduced (a legacy entry with no
+    /// recorded deploy-time hash).
+    pub fn get_market_wasm_hash_at_creation(env: Env, market_id: Bytes) -> Option<BytesN<32>> {
+        let (wasm_key_prefix, wasm_key_suffix) = market_wasm_key(&market_id);
+        env.storage()
+            .persistent()
+            .get(&(wasm_key_prefix, wasm_key_suffix))
     }
 
     /// Returns a bounded, stably-ordered (creation order) page of all markets
@@ -371,6 +476,74 @@ impl MarketFactory {
                     .get::<(_, _), MarketInfo>(&(key_prefix, key_suffix))
                 {
                     if info.end_time > now {
+                        result.push_back(info);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Returns a bounded page of the market registry together with a
+    /// high-water mark (C-164).
+    ///
+    /// The returned `u64` is the total market count (`MARKET_COUNT_KEY`)
+    /// as observed at the moment of this call. Callers paginating across
+    /// multiple calls should keep using the high-water mark from their
+    /// *first* page as the upper bound for subsequent `offset` values,
+    /// rather than re-reading the live count each time — new markets
+    /// created by other transactions while paging increase the live count
+    /// but are appended only at indices >= the original high-water mark,
+    /// so they never shift or duplicate already-seen entries.
+    ///
+    /// `limit` is capped at `MAX_PAGE_SIZE` regardless of the value
+    /// requested, to bound gas.
+    pub fn list_markets_page(env: Env, offset: u32, limit: u32) -> (Vec<MarketInfo>, u64) {
+        let high_water_mark: u64 = env.storage().persistent().get(&MARKET_COUNT_KEY).unwrap_or(0);
+        let page = Self::list_markets(env, offset, limit);
+        (page, high_water_mark)
+    }
+
+    /// Returns a bounded, paginated view of markets whose `end_time`
+    /// (scheduled completion) falls at or before `cutoff`, ordered by
+    /// creation order (C-163).
+    ///
+    /// `offset`/`limit` walk the underlying creation-order index exactly
+    /// like `list_active_markets`; `limit` is capped at `MAX_PAGE_SIZE`.
+    /// This is a read-only scan — no new storage keys are introduced, so
+    /// markets are not re-sorted by `end_time`, only filtered against it.
+    pub fn list_markets_by_scheduled_time(
+        env: Env,
+        cutoff: u64,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<MarketInfo> {
+        let total: u64 = env.storage().persistent().get(&MARKET_COUNT_KEY).unwrap_or(0);
+        let offset_u64 = offset as u64;
+        let capped_limit = if limit > MAX_PAGE_SIZE { MAX_PAGE_SIZE } else { limit };
+
+        let mut result: Vec<MarketInfo> = Vec::new(&env);
+        let mut count = 0u32;
+
+        for i in offset_u64..total {
+            if count >= capped_limit {
+                break;
+            }
+
+            let (idx_prefix, idx_suffix) = market_by_index_key(i);
+            if let Some(market_id) = env
+                .storage()
+                .persistent()
+                .get::<(_, _), Bytes>(&(idx_prefix, idx_suffix))
+            {
+                let (key_prefix, key_suffix) = market_key(&market_id);
+                if let Some(info) = env
+                    .storage()
+                    .persistent()
+                    .get::<(_, _), MarketInfo>(&(key_prefix, key_suffix))
+                {
+                    if info.end_time <= cutoff {
                         result.push_back(info);
                         count += 1;
                     }
@@ -470,8 +643,13 @@ impl MarketFactory {
         env.storage().persistent().get(&PAUSED).unwrap_or(false)
     }
 
-    /// Pauses the factory. While paused, `create_market` reverts; existing
-    /// markets are unaffected. Emits `protocol_paused`.
+    /// Pauses the factory with no explicit reason recorded (reason reads
+    /// back as an empty string via `get_pause_reason`). While paused,
+    /// `create_market` reverts; existing markets are unaffected. Emits
+    /// `protocol_paused`.
+    ///
+    /// Prefer `pause_factory_with_reason` (C-168) so operators and the
+    /// frontend can surface *why* the factory is paused.
     ///
     /// # Errors
     /// Returns `ContractError::Unauthorized` if `admin` does not match the
@@ -479,12 +657,53 @@ impl MarketFactory {
     pub fn pause_factory(env: Env, admin: Address) -> Result<(), ContractError> {
         Self::require_admin(&env, &admin)?;
         env.storage().persistent().set(&PAUSED, &true);
+        env.storage()
+            .persistent()
+            .set(&PAUSE_REASON, &String::from_str(&env, ""));
         events::emit_protocol_paused(&env);
         Ok(())
     }
 
-    /// Unpauses the factory, re-enabling `create_market`. Emits
-    /// `protocol_unpaused`.
+    /// Pauses the factory and records an explicit, human-readable reason
+    /// (C-168). While paused, `create_market` reverts; existing markets
+    /// are unaffected. Emits `protocol_paused`.
+    ///
+    /// The reason is stored verbatim and returned by `get_pause_reason`
+    /// until the factory is unpaused (or paused again with a new reason).
+    ///
+    /// # Errors
+    /// Returns `ContractError::Unauthorized` if `admin` does not match the
+    /// stored admin.
+    pub fn pause_factory_with_reason(
+        env: Env,
+        admin: Address,
+        reason: String,
+    ) -> Result<(), ContractError> {
+        Self::require_admin(&env, &admin)?;
+        env.storage().persistent().set(&PAUSED, &true);
+        env.storage().persistent().set(&PAUSE_REASON, &reason);
+        events::emit_protocol_paused(&env);
+        Ok(())
+    }
+
+    /// Returns the reason the factory was paused for, if it is currently
+    /// paused (C-168). Returns `None` if the factory is not paused, or
+    /// `Some("")` if it was paused via the reason-less `pause_factory`.
+    pub fn get_pause_reason(env: Env) -> Option<String> {
+        let paused: bool = env.storage().persistent().get(&PAUSED).unwrap_or(false);
+        if !paused {
+            return None;
+        }
+        Some(
+            env.storage()
+                .persistent()
+                .get(&PAUSE_REASON)
+                .unwrap_or_else(|| String::from_str(&env, "")),
+        )
+    }
+
+    /// Unpauses the factory, re-enabling `create_market`. Clears the
+    /// stored pause reason. Emits `protocol_unpaused`.
     ///
     /// # Errors
     /// Returns `ContractError::Unauthorized` if `admin` does not match the
@@ -492,6 +711,7 @@ impl MarketFactory {
     pub fn unpause_factory(env: Env, admin: Address) -> Result<(), ContractError> {
         Self::require_admin(&env, &admin)?;
         env.storage().persistent().set(&PAUSED, &false);
+        env.storage().persistent().remove(&PAUSE_REASON);
         events::emit_protocol_unpaused(&env);
         Ok(())
     }

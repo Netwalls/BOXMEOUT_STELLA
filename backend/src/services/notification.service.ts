@@ -10,13 +10,15 @@
  * Retention: rows older than NOTIFICATION_RETENTION_DAYS (default 90) are
  * removed by `pruneNotificationsOlderThan`. It is exposed for the retention
  * job and is safe to run repeatedly.
+ *
+ * B-190 (#1743): read notifications have their own, shorter retention
+ * (READ_NOTIFICATION_RETENTION_DAYS) and are deleted in bounded batches by
+ * `pruneReadNotifications`. Unread rows are never touched by that prune.
  */
 import { NotificationType, Prisma, PrismaClient } from "@prisma/client";
 import { db } from "../db";
 
-export const NOTIFICATION_RETENTION_DAYS = Number(
-  process.env.NOTIFICATION_RETENTION_DAYS ?? 90,
-);
+export const NOTIFICATION_RETENTION_DAYS = Number(process.env.NOTIFICATION_RETENTION_DAYS ?? 90);
 export const NOTIFICATION_PAGE_SIZE = 20;
 export const NOTIFICATION_MAX_PAGE_SIZE = 100;
 
@@ -51,7 +53,7 @@ export interface FanOutInput {
  */
 export function buildNotificationRows(
   bettors: string[],
-  input: FanOutInput,
+  input: FanOutInput
 ): Prisma.NotificationCreateManyInput[] {
   const unique = Array.from(new Set(bettors));
   return unique.map((address) => ({
@@ -70,7 +72,7 @@ export function buildNotificationRows(
  */
 export async function fanOutMarketNotifications(
   tx: PrismaClient,
-  input: FanOutInput,
+  input: FanOutInput
 ): Promise<number> {
   const bets = await tx.bet.findMany({
     where: { marketId: input.marketId },
@@ -80,7 +82,7 @@ export async function fanOutMarketNotifications(
 
   const rows = buildNotificationRows(
     bets.map((bet) => bet.bettor),
-    input,
+    input
   );
   if (rows.length === 0) return 0;
 
@@ -114,7 +116,7 @@ export interface NotificationPage {
 export async function listNotifications(
   address: string,
   options: ListNotificationsOptions = {},
-  client: PrismaClient = db,
+  client: PrismaClient = db
 ): Promise<NotificationPage> {
   const limit = Math.min(options.limit ?? NOTIFICATION_PAGE_SIZE, NOTIFICATION_MAX_PAGE_SIZE);
 
@@ -154,7 +156,7 @@ export async function markNotificationsRead(
   address: string,
   ids?: string[],
   client: PrismaClient = db,
-  now: Date = new Date(),
+  now: Date = new Date()
 ): Promise<number> {
   const result = await client.notification.updateMany({
     where: {
@@ -168,16 +170,129 @@ export async function markNotificationsRead(
 }
 
 /**
+ * B-188 (#1741): number of unread notifications for one wallet. The address
+ * filter keeps the count scoped to the caller's own inbox.
+ */
+export async function countUnreadNotifications(
+  address: string,
+  client: PrismaClient = db
+): Promise<number> {
+  return client.notification.count({ where: { address, readAt: null } });
+}
+
+/**
+ * B-189 (#1742): a point in the inbox up to which notifications are marked read.
+ * - `throughId`: a notification id the client has seen (e.g. the newest row of
+ *   the page it rendered). Every unread row at or before it in the
+ *   `(createdAt, id)` ordering is marked read.
+ * - `throughCreatedAt`: a timestamp; every unread row created at or before it
+ *   is marked read.
+ * Rows created after the watermark stay unread, so notifications that arrive
+ * while the user is looking at their list are not lost.
+ */
+export type ReadWatermark =
+  | { throughId: string; throughCreatedAt?: undefined }
+  | { throughCreatedAt: Date; throughId?: undefined };
+
+export class NotificationWatermarkNotFoundError extends Error {
+  constructor(id: string) {
+    super(`Notification ${id} not found`);
+    this.name = "NotificationWatermarkNotFoundError";
+  }
+}
+
+/**
+ * Marks the wallet's unread notifications read up to `watermark`.
+ * Idempotent: repeating the same request updates 0 rows. An empty inbox
+ * returns 0. A `throughId` that does not belong to `address` throws
+ * NotificationWatermarkNotFoundError, so one wallet cannot probe another's ids.
+ * Returns the number of rows updated.
+ */
+export async function markNotificationsReadThrough(
+  address: string,
+  watermark: ReadWatermark,
+  client: PrismaClient = db,
+  now: Date = new Date()
+): Promise<number> {
+  let where: Prisma.NotificationWhereInput;
+
+  if (watermark.throughId !== undefined) {
+    const anchor = await client.notification.findFirst({
+      where: { id: watermark.throughId, address },
+      select: { id: true, createdAt: true },
+    });
+    if (!anchor) {
+      throw new NotificationWatermarkNotFoundError(watermark.throughId);
+    }
+    where = {
+      address,
+      readAt: null,
+      OR: [
+        { createdAt: { lt: anchor.createdAt } },
+        { createdAt: anchor.createdAt, id: { lte: anchor.id } },
+      ],
+    };
+  } else {
+    where = { address, readAt: null, createdAt: { lte: watermark.throughCreatedAt } };
+  }
+
+  const result = await client.notification.updateMany({ where, data: { readAt: now } });
+  return result.count;
+}
+
+/**
  * Deletes notifications created before `now - days`. Returns the count removed.
  */
 export async function pruneNotificationsOlderThan(
   days: number = NOTIFICATION_RETENTION_DAYS,
   client: PrismaClient = db,
-  now: Date = new Date(),
+  now: Date = new Date()
 ): Promise<number> {
   const cutoff = new Date(now.getTime() - days * DAY_MS);
   const result = await client.notification.deleteMany({
     where: { createdAt: { lt: cutoff } },
   });
   return result.count;
+}
+
+export interface PruneReadOptions {
+  /** Rows deleted per statement. */
+  batchSize?: number;
+  /** Upper bound on statements per run, so one run cannot hold the DB for long. */
+  maxBatches?: number;
+}
+
+/**
+ * B-190 (#1743): deletes notifications that were read before `cutoff`
+ * (`readAt < cutoff`; a row read exactly at the cutoff is kept). Unread rows
+ * have a null `readAt` and never match. Deletes at most
+ * `batchSize * maxBatches` rows per call; the rest are picked up next run.
+ * Returns the number of rows removed.
+ */
+export async function pruneReadNotifications(
+  cutoff: Date,
+  options: PruneReadOptions = {},
+  client: PrismaClient = db
+): Promise<number> {
+  const batchSize = Math.max(1, options.batchSize ?? 1000);
+  const maxBatches = Math.max(1, options.maxBatches ?? 50);
+
+  let deleted = 0;
+  for (let batch = 0; batch < maxBatches; batch++) {
+    const rows = await client.notification.findMany({
+      where: { readAt: { not: null, lt: cutoff } },
+      orderBy: { readAt: "asc" },
+      select: { id: true },
+      take: batchSize,
+    });
+    if (rows.length === 0) break;
+
+    const result = await client.notification.deleteMany({
+      where: { id: { in: rows.map((row) => row.id) }, readAt: { not: null, lt: cutoff } },
+    });
+    deleted += result.count;
+
+    if (rows.length < batchSize) break;
+  }
+  return deleted;
 }

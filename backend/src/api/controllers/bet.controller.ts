@@ -3,7 +3,7 @@ import { BetSide } from "@prisma/client";
 import { z } from "zod";
 import { logger } from "../../logger";
 import * as betService from "../../services/bet.service";
-import { ok, fail } from "../response";
+import { ok, fail, toAtomicString } from "../response";
 import { pageQuerySchema } from "../schemas/pagination";
 
 // ─── Validation schemas ───────────────────────────────────────────────────────
@@ -159,6 +159,14 @@ const leaderboardQuerySchema = z.object({
  * Ranks bettors for the requested window. Responds with the ranked entries array
  * (see frontend/lib/api.ts fetchLeaderboard). When another page exists the
  * `X-Next-Cursor` response header carries the cursor to pass back as `cursor`.
+ *
+ * Ranking (#1737): `rank` is unique and ordinal. Equal primary scores are ordered
+ * by the secondary keys in bet.service.ts, then by bettor address. The
+ * `X-Rank-Tie-Policy` header states the policy ("ordinal").
+ *
+ * Serialization (#1740): realisedProfit, totalStaked and totalPayout are atomic
+ * units. They are sent as exact decimal strings, because they can exceed the
+ * JavaScript safe integer range and realisedProfit can be negative.
  */
 export async function getLeaderboardHandler(req: Request, res: Response): Promise<void> {
   const parsed = leaderboardQuerySchema.safeParse(req.query);
@@ -192,9 +200,66 @@ export async function getLeaderboardHandler(req: Request, res: Response): Promis
     if (result.nextCursor) {
       res.setHeader("X-Next-Cursor", result.nextCursor);
     }
-    res.status(200).json(result.entries);
+    res.setHeader("X-Rank-Tie-Policy", result.tiePolicy);
+    // bigint values cannot go through JSON.stringify, so money fields are sent as strings.
+    res.status(200).json(
+      result.entries.map((entry) => ({
+        ...entry,
+        realisedProfit: toAtomicString(entry.realisedProfit),
+        totalStaked: toAtomicString(entry.totalStaked),
+        totalPayout: toAtomicString(entry.totalPayout),
+      })),
+    );
   } catch (err) {
     logger.error({ err }, "getLeaderboardHandler failed");
     res.status(500).json({ error: "Internal server error" });
+  }
+}
+
+// ─── Own-wallet leaderboard rank (F-197) ──────────────────────────────────────
+
+const leaderboardRankQuerySchema = z.object({
+  period: leaderboardWindowSchema.default("all"),
+});
+
+/**
+ * GET /api/leaderboard/rank/:address?period=7d|30d|all
+ * Returns the wallet's position among all qualifying bettors for the period.
+ * `entry` is null when the wallet is unranked (no claimed bets, or fewer than
+ * the minimum). Bigints are sent as decimal strings. Per-wallet, so not cacheable.
+ */
+export async function getLeaderboardRankHandler(req: Request, res: Response): Promise<void> {
+  const addressParsed = stellarAddressSchema.safeParse(req.params.address);
+  const queryParsed = leaderboardRankQuerySchema.safeParse(req.query);
+  if (!addressParsed.success || !queryParsed.success) {
+    fail(res, 400, "VALIDATION_ERROR", "Invalid address or period");
+    return;
+  }
+
+  try {
+    const result = await betService.getLeaderboardRank(addressParsed.data, queryParsed.data.period);
+    const entry = result.entry;
+    res.setHeader("Cache-Control", "private, no-store");
+    ok(res, {
+      period: result.period,
+      minBets: result.minBets,
+      rankedBettors: result.rankedBettors,
+      entry: entry
+        ? {
+            rank: entry.rank,
+            bettor: entry.bettor,
+            realisedProfit: entry.realisedProfit.toString(),
+            totalStaked: entry.totalStaked.toString(),
+            totalPayout: entry.totalPayout.toString(),
+            settledBets: entry.settledBets,
+            wonBets: entry.wonBets,
+            winRate: entry.winRate,
+            roi: entry.roi,
+          }
+        : null,
+    });
+  } catch (err) {
+    logger.error({ err }, "getLeaderboardRankHandler failed");
+    fail(res, 500, "INTERNAL_ERROR", "Internal server error");
   }
 }

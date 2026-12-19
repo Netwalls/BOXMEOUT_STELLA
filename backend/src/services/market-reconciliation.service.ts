@@ -49,30 +49,92 @@ export interface ReconcileReport {
 }
 
 export interface SweepOptions extends ReconcileOptions {
+  /** Most markets reconciled in one execution window (B-174). */
   sampleSize?: number;
+  /** Markets fetched per page while scanning. */
+  pageSize?: number;
   lookbackDays?: number;
   now?: Date;
 }
 
+/** Mismatch count per drifted field. Bounded: one key per DriftField. */
+export type FieldBreakdown = Record<DriftField, number>;
+
+/**
+ * B-174: position of the last market reconciled in an unfinished pass. The
+ * scan is ordered by (scheduledAt desc, id desc), so the pair is a stable
+ * cursor even when several markets share the same scheduledAt. `since` pins
+ * the lookback window so a resumed pass sees the same candidate set.
+ */
+export interface ResumeMarker {
+  scheduledAt: string;
+  id: string;
+  since: string;
+}
+
 export interface SweepReport {
-  checked: number;
-  drifted: number;
+  /** B-173: markets read from the store in this window. */
+  scanned: number;
+  /** Markets whose DB row agreed with chain state. */
+  matched: number;
+  /** Markets with at least one drifted field. Each market counts once. */
+  mismatched: number;
   failed: number;
+  /** B-173: drifted field occurrences, one bucket per reconciled field. */
+  fieldBreakdown: FieldBreakdown;
+  /** @deprecated use matched + mismatched. Markets reconciled without error. */
+  checked: number;
+  /** @deprecated use mismatched. */
+  drifted: number;
+  /** Per-market drift, capped at MAX_REPORTED_MARKETS. */
   reports: ReconcileReport[];
+  /** True when more mismatches were found than `reports` holds. */
+  reportsTruncated: boolean;
+  /** B-174: true when this window reached the end of the pass. */
+  complete: boolean;
+  /** Marker this window started from, or null for a fresh pass. */
+  resumedFrom: ResumeMarker | null;
+}
+
+export interface MarketPageArgs {
+  since: Date;
+  /** Exclusive cursor: return markets strictly after it in scan order. Absent on a fresh pass. */
+  after?: { scheduledAt: Date; id: string };
+  take: number;
 }
 
 export interface ReconcilerDeps {
   loadMarket(marketId: string): Promise<DbMarket | null>;
-  /** Open markets plus any market scheduled on or after `since`, newest first. */
-  sampleMarkets(args: { since: Date; take: number }): Promise<DbMarket[]>;
+  /**
+   * Open markets plus any market scheduled on or after `since`, ordered by
+   * scheduledAt desc then id desc, starting strictly after `after`.
+   */
+  sampleMarkets(args: MarketPageArgs): Promise<DbMarket[]>;
   repairMarket(marketId: string, data: Partial<OnChainMarket>): Promise<void>;
   readOnChain(contractAddress: string): Promise<OnChainMarket>;
+  /** B-174: persisted resume marker. Optional; without it every run is a full pass. */
+  loadResumeMarker?(): Promise<ResumeMarker | null>;
+  saveResumeMarker?(marker: ResumeMarker | null): Promise<void>;
 }
 
 const MARKET_STATUSES: readonly string[] = ["Open", "Locked", "Resolved", "Cancelled", "Disputed"];
 const OUTCOMES: readonly string[] = ["FighterA", "FighterB", "Draw", "NoContest"];
 const DEFAULT_SAMPLE_SIZE = 50;
 const DEFAULT_LOOKBACK_DAYS = 30;
+const DEFAULT_PAGE_SIZE = 25;
+/** Upper bound on per-market entries kept in a sweep report. */
+export const MAX_REPORTED_MARKETS = 100;
+export const DRIFT_FIELDS: readonly DriftField[] = [
+  "status",
+  "outcome",
+  "poolA",
+  "poolB",
+  "totalPool",
+];
+
+export function emptyFieldBreakdown(): FieldBreakdown {
+  return { status: 0, outcome: 0, poolA: 0, poolB: 0, totalPool: 0 };
+}
 
 const driftCounter = (() => {
   const name = "market_reconciliation_drift_total";
@@ -149,7 +211,7 @@ export function detectDrift(db: DbMarket, chain: OnChainMarket): DriftEntry[] {
 export function createReconciler(deps: ReconcilerDeps) {
   async function reconcileMarket(
     marketId: string,
-    options: ReconcileOptions = {},
+    options: ReconcileOptions = {}
   ): Promise<ReconcileReport> {
     const market = await deps.loadMarket(marketId);
     if (!market) {
@@ -187,35 +249,98 @@ export function createReconciler(deps: ReconcilerDeps) {
   }
 
   async function runSweep(options: SweepOptions = {}): Promise<SweepReport> {
-    const sampleSize = options.sampleSize ?? DEFAULT_SAMPLE_SIZE;
+    const budget = Math.max(1, options.sampleSize ?? DEFAULT_SAMPLE_SIZE);
+    const pageSize = Math.max(1, Math.min(options.pageSize ?? DEFAULT_PAGE_SIZE, budget));
     const lookbackDays = options.lookbackDays ?? DEFAULT_LOOKBACK_DAYS;
     const now = options.now ?? new Date();
-    const since = new Date(now.getTime() - lookbackDays * 24 * 60 * 60 * 1000);
 
-    const candidates = await deps.sampleMarkets({ since, take: sampleSize });
-    const report: SweepReport = { checked: 0, drifted: 0, failed: 0, reports: [] };
+    const resumedFrom = (await deps.loadResumeMarker?.()) ?? null;
+    const since = resumedFrom
+      ? new Date(resumedFrom.since)
+      : new Date(now.getTime() - lookbackDays * 24 * 60 * 60 * 1000);
+    let after: MarketPageArgs["after"] = resumedFrom
+      ? { scheduledAt: new Date(resumedFrom.scheduledAt), id: resumedFrom.id }
+      : undefined;
 
-    for (const market of candidates) {
-      try {
-        const result = await reconcileMarket(market.id, options);
-        report.checked += 1;
-        if (result.drift.length > 0) {
+    const report: SweepReport = {
+      scanned: 0,
+      matched: 0,
+      mismatched: 0,
+      failed: 0,
+      fieldBreakdown: emptyFieldBreakdown(),
+      checked: 0,
+      drifted: 0,
+      reports: [],
+      reportsTruncated: false,
+      complete: false,
+      resumedFrom,
+    };
+
+    while (report.scanned < budget) {
+      const take = Math.min(pageSize, budget - report.scanned);
+      const page = await deps.sampleMarkets(after ? { since, after, take } : { since, take });
+
+      for (const market of page) {
+        report.scanned += 1;
+        try {
+          const result = await reconcileMarket(market.id, options);
+          report.checked += 1;
+          if (result.drift.length === 0) {
+            report.matched += 1;
+            continue;
+          }
+          // One market counts once in the totals, however many fields drifted.
+          report.mismatched += 1;
           report.drifted += 1;
-          report.reports.push(result);
+          for (const field of new Set(result.drift.map((d) => d.field))) {
+            report.fieldBreakdown[field] += 1;
+          }
+          if (report.reports.length < MAX_REPORTED_MARKETS) {
+            report.reports.push(result);
+          } else {
+            report.reportsTruncated = true;
+          }
+        } catch (err) {
+          // One bad market or RPC error must not stop the rest of the sweep.
+          report.failed += 1;
+          logger.error(
+            { marketId: market.id, err: (err as Error).message },
+            "market reconciliation failed"
+          );
         }
-      } catch (err) {
-        // One bad market or RPC error must not stop the rest of the sweep.
-        report.failed += 1;
-        logger.error(
-          { marketId: market.id, err: (err as Error).message },
-          "market reconciliation failed",
-        );
       }
+
+      if (page.length < take) {
+        report.complete = true;
+        break;
+      }
+
+      const last = page[page.length - 1];
+      after = { scheduledAt: last.scheduledAt, id: last.id };
+      // Persist after every page so an interrupted window resumes here.
+      await deps.saveResumeMarker?.({
+        scheduledAt: last.scheduledAt.toISOString(),
+        id: last.id,
+        since: since.toISOString(),
+      });
+    }
+
+    if (report.complete) {
+      // A full pass finished: the next run starts a fresh pass.
+      await deps.saveResumeMarker?.(null);
     }
 
     logger.info(
-      { checked: report.checked, drifted: report.drifted, failed: report.failed },
-      "market reconciliation sweep finished",
+      {
+        scanned: report.scanned,
+        matched: report.matched,
+        mismatched: report.mismatched,
+        failed: report.failed,
+        fieldBreakdown: report.fieldBreakdown,
+        complete: report.complete,
+        resumed: resumedFrom !== null,
+      },
+      "market reconciliation sweep finished"
     );
     return report;
   }

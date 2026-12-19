@@ -3,19 +3,15 @@ import { Market, MarketStatus } from "@/lib/api";
 import { MarketStatusBadge } from "./MarketStatusBadge";
 import { MarketOddsBar } from "./MarketOddsBar";
 import { CountdownTimer } from "./CountdownTimer";
+import { TimeZoneMode, formatEventDateTime, timeZoneLabel } from "@/lib/eventTime";
 
 export interface MarketCardProps {
   market: Market;
   showOdds?: boolean;
-  /**
-   * #1683 — when provided, the card shows a "Compare" toggle. The toggle sits
-   * outside the card link so it isn't an interactive element nested in another.
-   */
-  onToggleCompare?: (market: Market) => void;
-  /** Whether this market is currently selected for comparison. */
-  compareSelected?: boolean;
-  /** True when the comparison limit is reached and this card isn't selected. */
-  compareLimitReached?: boolean;
+  /** Whether this market is on the visitor's watchlist. Enables the watch toggle when set. */
+  isWatched?: boolean;
+  /** Called when the visitor toggles the watch button. */
+  onToggleWatch?: (marketId: string) => void;
 }
 
 /** Returns the bottom-section content for each market status */
@@ -97,9 +93,8 @@ function MarketCardFooter({ market }: { market: Market }): JSX.Element {
 export default function MarketCard({
   market,
   showOdds = true,
-  onToggleCompare,
-  compareSelected = false,
-  compareLimitReached = false,
+  isWatched,
+  onToggleWatch,
 }: MarketCardProps): JSX.Element {
   const card = (
     <Link
@@ -115,12 +110,22 @@ export default function MarketCard({
         <MarketStatusBadge status={market.status} />
       </div>
 
-      {/* Weight class + date */}
-      <p className="text-xs text-gray-500 mb-3">
-        {market.fighterA.weightClass} ·{" "}
+      {/* Weight class + fight start, labelled with the zone it is shown in */}
+      <p className="text-xs text-gray-500 mb-1">
+        {market.fighterA.weightClass} · Fight{" "}
         <time dateTime={market.scheduledAt}>
-          {new Date(market.scheduledAt).toLocaleDateString()}
-        </time>
+          {formatEventDateTime(market.scheduledAt, timeZoneMode)}
+        </time>{" "}
+        <span data-testid="market-card-tz" className="text-gray-400">
+          {zone}
+        </span>
+      </p>
+      <p className="text-xs text-gray-500 mb-3">
+        Bets close{" "}
+        <time dateTime={market.bettingEndsAt}>
+          {formatEventDateTime(market.bettingEndsAt, timeZoneMode)}
+        </time>{" "}
+        {zone}
       </p>
 
       {/* Status-specific footer */}
@@ -128,39 +133,26 @@ export default function MarketCard({
     </Link>
   );
 
-  if (!onToggleCompare) return card;
+  if (!onToggleWatch) return card;
 
-  const fight = `${market.fighterA.name} vs ${market.fighterB.name}`;
-  const blocked = compareLimitReached && !compareSelected;
-  const limitHintId = `compare-limit-${market.id}`;
-
+  const watched = Boolean(isWatched);
+  // The toggle sits outside the link so it isn't a nested interactive element.
   return (
-    <div className="flex flex-col gap-2">
+    <div className="relative">
       {card}
       <button
         type="button"
-        onClick={() => {
-          if (!blocked) onToggleCompare(market);
-        }}
-        aria-pressed={compareSelected}
-        aria-disabled={blocked || undefined}
-        aria-describedby={blocked ? limitHintId : undefined}
-        aria-label={compareSelected ? `Remove ${fight} from comparison` : `Compare ${fight}`}
-        className={`self-start rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
-          compareSelected
-            ? "bg-amber-500 text-black"
-            : blocked
-            ? "bg-gray-800 text-gray-500 cursor-not-allowed"
-            : "bg-gray-800 text-gray-300 hover:text-white border border-gray-700"
+        onClick={() => onToggleWatch(market.id)}
+        aria-pressed={watched}
+        aria-label={`${watched ? "Remove" : "Add"} ${market.fighterA.name} versus ${market.fighterB.name} ${watched ? "from" : "to"} watchlist`}
+        className={`absolute bottom-3 right-3 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+          watched
+            ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
+            : "bg-gray-700/80 text-gray-300 hover:bg-gray-700"
         }`}
       >
-        {compareSelected ? "✓ Comparing" : "Compare"}
+        <span aria-hidden="true">{watched ? "★" : "☆"}</span> {watched ? "Watching" : "Watch"}
       </button>
-      {blocked && (
-        <span id={limitHintId} className="sr-only">
-          Two markets are already selected. Remove one to compare this market.
-        </span>
-      )}
     </div>
   );
 }

@@ -6,6 +6,16 @@ import {
   getUserBetsHandler,
   getUserActivityHandler,
 } from "../controllers/user.controller";
+import {
+  getNotificationsHandler,
+  getUnreadCountHandler,
+  markNotificationsReadHandler,
+} from "../controllers/notification.controller";
+import {
+  getWatchlistHandler,
+  putWatchlistHandler,
+  deleteWatchlistHandler,
+} from "../controllers/watchlist.controller";
 import { requireOwnAddress, walletAuthMiddleware } from "../middleware/walletAuth.middleware";
 import { validate } from "../middleware/validate";
 import { addressParams, pagedQuery, userBetsQuery } from "../schemas/routes.schema";
@@ -29,13 +39,21 @@ router.put(
 );
 
 // GET /api/users/:address/bets      — cursor-paginated bet history (#1088, #1244)
-router.get("/:address/bets", validate({ params: addressParams, query: userBetsQuery }), getUserBetsHandler);
+router.get(
+  "/:address/bets",
+  validate({ params: addressParams, query: userBetsQuery }),
+  getUserBetsHandler
+);
 
 // GET /api/users/:address/activity  — unified bets/claims/refunds/disputes feed (#1588 B-152)
 router.get("/:address/activity", getUserActivityHandler);
 
 // GET /api/users/:address/positions — paginated open positions (#1088)
-router.get("/:address/positions", validate({ params: addressParams, query: pagedQuery }), getUserPositionsHandler);
+router.get(
+  "/:address/positions",
+  validate({ params: addressParams, query: pagedQuery }),
+  getUserPositionsHandler
+);
 
 // GET /api/users/:address/notifications — owner-only, cursor-paginated (#1569 B-133)
 router.get(
@@ -45,7 +63,16 @@ router.get(
   getNotificationsHandler
 );
 
-// POST /api/users/:address/notifications/read — owner-only; body { ids? } (#1569 B-133)
+// GET /api/users/:address/notifications/unread-count — owner-only (#1741 B-188)
+router.get(
+  "/:address/notifications/unread-count",
+  walletAuthMiddleware({ whitelist: [] }),
+  requireOwnAddress,
+  getUnreadCountHandler
+);
+
+// POST /api/users/:address/notifications/read — owner-only;
+// body { ids? } | { throughId } | { throughCreatedAt } (#1569 B-133, #1742 B-189)
 router.post(
   "/:address/notifications/read",
   walletAuthMiddleware({ whitelist: [] }),

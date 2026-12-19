@@ -49,6 +49,8 @@ export interface ProviderClientOptions {
   failureThreshold?: number;
   /** How long the circuit stays open before a single trial call. */
   cooldownMs?: number;
+  /** Maximum concurrent trial calls admitted while the circuit is half-open. */
+  probeLimit?: number;
   // Injection points so tests run without real network or wall-clock time.
   fetchImpl?: typeof fetch;
   random?: () => number;
@@ -84,6 +86,7 @@ export function createProviderClient(opts: ProviderClientOptions): ProviderClien
     maxDelayMs = 8_000,
     failureThreshold = 5,
     cooldownMs = 30_000,
+    probeLimit = 1,
     fetchImpl = fetch,
     random = Math.random,
     sleep = defaultSleep,
@@ -93,6 +96,7 @@ export function createProviderClient(opts: ProviderClientOptions): ProviderClien
   let circuit: CircuitState = "closed";
   let consecutiveFailures = 0;
   let openedAt = 0;
+  let inFlightProbes = 0;
 
   function setCircuit(next: CircuitState): void {
     if (next === circuit) return;
@@ -102,13 +106,19 @@ export function createProviderClient(opts: ProviderClientOptions): ProviderClien
   }
 
   function beforeCall(): void {
-    if (circuit !== "open") return;
-    if (now() - openedAt < cooldownMs) throw new CircuitOpenError(name);
-    setCircuit("half-open");
+    if (circuit === "open") {
+      if (now() - openedAt < cooldownMs) throw new CircuitOpenError(name);
+      setCircuit("half-open");
+    }
+    if (circuit === "half-open") {
+      if (inFlightProbes >= probeLimit) throw new CircuitOpenError(name);
+      inFlightProbes += 1;
+    }
   }
 
   function recordSuccess(): void {
     consecutiveFailures = 0;
+    inFlightProbes = 0;
     setCircuit("closed");
   }
 
@@ -116,6 +126,7 @@ export function createProviderClient(opts: ProviderClientOptions): ProviderClien
     consecutiveFailures += 1;
     if (circuit === "half-open" || consecutiveFailures >= failureThreshold) {
       openedAt = now();
+      inFlightProbes = 0;
       setCircuit("open");
     }
   }
@@ -171,28 +182,35 @@ export function createProviderClient(opts: ProviderClientOptions): ProviderClien
   return {
     async getJson<T>(url: string, init: RequestInit, schema: ZodType<T>): Promise<T | null> {
       beforeCall();
+      const isProbe = circuit === "half-open";
 
-      for (let attempt = 0; ; attempt++) {
-        try {
-          const result = await attemptOnce(url, init, schema);
-          recordSuccess();
-          return result;
-        } catch (err) {
-          const retryable = err instanceof TransientProviderError;
-          if (!retryable || attempt >= maxRetries) {
-            recordFailure();
-            logger.error(
-              { provider: name, attempt: attempt + 1, err: (err as Error).message },
-              "external provider call failed",
+      try {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const result = await attemptOnce(url, init, schema);
+            recordSuccess();
+            return result;
+          } catch (err) {
+            const retryable = err instanceof TransientProviderError;
+            if (!retryable || attempt >= maxRetries) {
+              recordFailure();
+              logger.error(
+                { provider: name, attempt: attempt + 1, err: (err as Error).message },
+                "external provider call failed",
+              );
+              throw err;
+            }
+            const delay = backoffMs(attempt);
+            logger.warn(
+              { provider: name, attempt: attempt + 1, delayMs: delay, err: (err as Error).message },
+              "external provider call failed, retrying",
             );
-            throw err;
+            await sleep(delay);
           }
-          const delay = backoffMs(attempt);
-          logger.warn(
-            { provider: name, attempt: attempt + 1, delayMs: delay, err: (err as Error).message },
-            "external provider call failed, retrying",
-          );
-          await sleep(delay);
+        }
+      } finally {
+        if (isProbe && circuit === "half-open" && inFlightProbes > 0) {
+          inFlightProbes -= 1;
         }
       }
     },

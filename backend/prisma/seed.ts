@@ -1,14 +1,22 @@
 /**
  * B-139: sample data for local development.
+ * B-196: deterministic "small" / "medium" / "large" dataset-size profiles
+ * for staging seeding and load testing.
  *
- *   npm run db:seed
+ *   npm run db:seed                  # "small" (default)
+ *   npm run db:seed:medium
+ *   npm run db:seed:large
+ *   ts-node prisma/seed.ts --profile=large
  *
  * Creates categories, an oracle, one market in each status, bets on both
  * sides, one resolved market with claimed payouts and one disputed market.
+ * "medium" and "large" additionally generate synthetic Open markets with
+ * bets, built from a fixed-seed PRNG so the row counts, ids and timestamps
+ * are identical across runs and across machines.
  *
  * Idempotent: every row has a fixed id or unique key and is written with an
- * upsert, so running it twice leaves the database unchanged. Refuses to run
- * when NODE_ENV=production.
+ * upsert, so running any profile twice leaves the database unchanged (no
+ * duplicates are created on a rerun). Refuses to run when NODE_ENV=production.
  */
 
 import { PrismaClient } from "@prisma/client";
@@ -65,6 +73,92 @@ export interface SeedPlan {
 const BASE = Date.UTC(2026, 0, 1, 12, 0, 0);
 const DAY = 24 * 60 * 60 * 1000;
 
+/** Named dataset-size profiles for staging seeding and load testing (B-196). */
+export type SeedProfile = "small" | "medium" | "large";
+
+/** Number of extra synthetic Open markets (and their bets) each profile adds
+ * on top of the fixed "small" baseline above. */
+const PROFILE_EXTRA_MARKETS: Record<SeedProfile, number> = {
+  small: 0,
+  medium: 25,
+  large: 250,
+};
+
+/** Fixed seed for the synthetic-data PRNG, so "medium"/"large" produce byte-
+ * identical plans (ids, addresses, amounts, timestamps) on every run. */
+const PRNG_SEED = 0x5eed_b196;
+
+/** Deterministic mulberry32 PRNG. Same seed -> same sequence, always. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function parseProfileArg(argv: readonly string[]): SeedProfile {
+  const flag = argv.find((a) => a.startsWith("--profile="));
+  const value = flag ? flag.slice("--profile=".length) : process.env.SEED_PROFILE ?? "small";
+  if (value === "small" || value === "medium" || value === "large") {
+    return value;
+  }
+  throw new Error(`Unknown seed profile "${value}" (expected small|medium|large)`);
+}
+
+/** Builds the extra synthetic Open markets/bets for a given profile, using a
+ * fixed-seed PRNG so repeated runs (and reruns against the same or a fresh
+ * disposable database) produce identical rows. */
+function buildSyntheticExtras(
+  profile: SeedProfile,
+  categories: SeedCategory[],
+): { markets: SeedMarket[]; bets: SeedBet[] } {
+  const count = PROFILE_EXTRA_MARKETS[profile];
+  const rand = mulberry32(PRNG_SEED);
+  const markets: SeedMarket[] = [];
+  const bets: SeedBet[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const marketId = `seed-market-synthetic-${profile}-${i}`;
+    const category = categories[i % categories.length];
+    const scheduledAt = new Date(BASE + (i + 10) * DAY);
+    const bettingEndsAt = new Date(scheduledAt.getTime() - 60 * 60 * 1000);
+    markets.push({
+      id: marketId,
+      contractAddress: `C${`SYN${profile.toUpperCase()}${i}`.padEnd(55, "X")}`,
+      question: `Synthetic load-test market #${i} (${profile})`,
+      status: "Open",
+      outcome: null,
+      categoryId: category.id,
+      oracleAddress: ORACLE_ADDRESS,
+      scheduledAt,
+      bettingEndsAt,
+      resolvedAt: null,
+    });
+
+    const betsPerMarket = 2 + Math.floor(rand() * 3); // 2-4 bets, deterministic
+    for (let n = 0; n < betsPerMarket; n++) {
+      const side: "FighterA" | "FighterB" = rand() < 0.5 ? "FighterA" : "FighterB";
+      const amount = BigInt(1_000_000 + Math.floor(rand() * 50) * 1_000_000);
+      bets.push({
+        id: `${marketId}-bet-${n + 1}`,
+        marketId,
+        bettor: `G${`SYN${profile.toUpperCase()}B${i}N${n}`.padEnd(55, "F")}`,
+        side,
+        amount,
+        placedAt: new Date(scheduledAt.getTime() - (n + 1) * 60 * 1000),
+        claimed: false,
+        payout: null,
+      });
+    }
+  }
+
+  return { markets, bets };
+}
+
 const ORACLE_ADDRESS = `G${"ORACLE".padEnd(55, "A")}`;
 const ADMIN_ADDRESS = `G${"ADMIN".padEnd(55, "B")}`;
 const BETTORS = [
@@ -87,8 +181,9 @@ const MARKET_SPECS: Array<{
   { key: "cancelled", status: "Cancelled", outcome: null, categoryIndex: 0, question: "Will the rematch happen this year?" },
 ];
 
-/** Builds the full seed dataset. Pure: no database access. */
-export function buildSeedPlan(): SeedPlan {
+/** Builds the full seed dataset for the given profile. Pure: no database
+ * access. Defaults to "small" (the original fixed baseline). */
+export function buildSeedPlan(profile: SeedProfile = "small"): SeedPlan {
   const categories: SeedCategory[] = [
     { id: "seed-cat-heavyweight", name: "Heavyweight", slug: "heavyweight" },
     { id: "seed-cat-welterweight", name: "Welterweight", slug: "welterweight" },
@@ -150,6 +245,10 @@ export function buildSeedPlan(): SeedPlan {
       raisedBy: ADMIN_ADDRESS,
       reason: "Sample dispute: result under review",
     }));
+
+  const extras = buildSyntheticExtras(profile, categories);
+  markets.push(...extras.markets);
+  bets.push(...extras.bets);
 
   return { categories, oracles, markets, bets, oracleResults, disputes };
 }
@@ -230,10 +329,11 @@ export async function applySeedPlan(db: PrismaClient, plan: SeedPlan): Promise<v
 
 async function main(): Promise<void> {
   assertSeedAllowed();
+  const profile = parseProfileArg(process.argv.slice(2));
   const db = new PrismaClient();
   try {
-    await applySeedPlan(db, buildSeedPlan());
-    console.log("Seed complete.");
+    await applySeedPlan(db, buildSeedPlan(profile));
+    console.log(`Seed complete (profile: ${profile}).`);
   } finally {
     await db.$disconnect();
   }
