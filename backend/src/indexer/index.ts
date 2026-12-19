@@ -18,29 +18,70 @@
  *
  * Optional:
  *   INDEXER_METRICS_PORT       - Port for the Prometheus /metrics endpoint (default 9100)
+ *
+ * Backfill (B-172 / #1725):
+ *   npm run indexer -- --backfill --from=<ledger> --to=<ledger> [--dry-run]
+ *
+ *   Replays a bounded ledger range without moving the live cursor. With
+ *   --dry-run it prints the plan (network, requested/effective range,
+ *   provider history, supported event classes) and writes nothing.
  */
 import express from "express";
-import { startIndexer, stopIndexer } from "../services/indexer.service";
+import type { Server } from "http";
+import { runBackfill, startIndexer, stopIndexer } from "../services/indexer.service";
 import { db } from "../db";
 import { redis } from "../lib/redis";
 import { logger } from "../logger";
 import { metricsRouter } from "../metrics";
 
+// ─── Backfill mode (B-172) ────────────────────────────────────────────────────
+
+function argValue(name: string): string | undefined {
+  const prefix = `--${name}=`;
+  return process.argv.find((a) => a.startsWith(prefix))?.slice(prefix.length);
+}
+
+async function runBackfillCli(): Promise<never> {
+  const fromLedger = Number(argValue("from"));
+  const toLedger = Number(argValue("to"));
+  const dryRun = process.argv.includes("--dry-run");
+  let exitCode = 0;
+  try {
+    const result = await runBackfill({ fromLedger, toLedger, dryRun });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  } catch (err) {
+    logger.error({ err }, "Backfill failed");
+    exitCode = 1;
+  } finally {
+    await db.$disconnect().catch(() => undefined);
+    await redis.quit().catch(() => undefined);
+  }
+  process.exit(exitCode);
+}
+
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 
-// B-112: the indexer runs in its own process, so it serves its own /metrics for
-// Prometheus. Without this the lag gauges and histograms are not scrapeable.
-const METRICS_PORT = parseInt(process.env.INDEXER_METRICS_PORT ?? "9100", 10);
-const metricsServer = express()
-  .use(metricsRouter)
-  .listen(METRICS_PORT, () => {
-    logger.info({ port: METRICS_PORT }, "Indexer metrics endpoint listening");
+let metricsServer: Server | null = null;
+
+function bootIndexer(): void {
+  // B-112: the indexer runs in its own process, so it serves its own /metrics for
+  // Prometheus. Without this the lag gauges and histograms are not scrapeable.
+  const METRICS_PORT = parseInt(process.env.INDEXER_METRICS_PORT ?? "9100", 10);
+  metricsServer = express()
+    .use(metricsRouter)
+    .listen(METRICS_PORT, () => {
+      logger.info({ port: METRICS_PORT }, "Indexer metrics endpoint listening");
+    });
+
+  startIndexer().catch((err) => {
+    logger.fatal({ err }, "Indexer crashed");
+    process.exit(1);
   });
 
-startIndexer().catch((err) => {
-  logger.fatal({ err }, "Indexer crashed");
-  process.exit(1);
-});
+  // B-55: Deduplicated signal handlers.
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+}
 
 // ─── Graceful shutdown ────────────────────────────────────────────────────────
 
@@ -48,10 +89,7 @@ startIndexer().catch((err) => {
  * Configurable forced-exit timeout (ms).
  * Override via SHUTDOWN_TIMEOUT_MS env var.
  */
-const SHUTDOWN_TIMEOUT_MS = parseInt(
-  process.env.SHUTDOWN_TIMEOUT_MS ?? "10000",
-  10
-);
+const SHUTDOWN_TIMEOUT_MS = parseInt(process.env.SHUTDOWN_TIMEOUT_MS ?? "10000", 10);
 
 let shutdownInProgress = false;
 
@@ -74,7 +112,8 @@ async function shutdown(signal: string): Promise<void> {
     logger.info("Indexer loop stopped");
 
     // 2. Stop serving metrics.
-    await new Promise<void>((resolve) => metricsServer.close(() => resolve()));
+    const server = metricsServer;
+    if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
 
     // 3. Close Prisma connection pool.
     await db.$disconnect();
@@ -94,6 +133,10 @@ async function shutdown(signal: string): Promise<void> {
   }
 }
 
-// B-55: Deduplicated signal handlers.
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
+// ─── Entry ────────────────────────────────────────────────────────────────────
+
+if (process.argv.includes("--backfill")) {
+  void runBackfillCli();
+} else {
+  bootIndexer();
+}

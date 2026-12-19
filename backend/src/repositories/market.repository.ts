@@ -68,6 +68,17 @@ interface SuggestRow {
   question: string | null;
   fighterAName: string | null;
   fighterBName: string | null;
+  fighterAAliases: string[] | null;
+  fighterBAliases: string[] | null;
+}
+
+/** Returns true if any alias in the bounded list starts with (or has a word starting with) `needle`. */
+function matchesAnyAlias(aliases: string[] | null | undefined, needle: string): string | null {
+  if (!aliases) return null;
+  for (const alias of aliases) {
+    if (matchesPrefix(alias, needle)) return alias;
+  }
+  return null;
 }
 
 /**
@@ -105,22 +116,35 @@ export async function suggestMarkets(q: string): Promise<MarketSuggestion[]> {
 
   const rows = await prisma.$queryRaw<SuggestRow[]>`
     SELECT
-      id,
-      question,
-      "fighterA"->>'name' AS "fighterAName",
-      "fighterB"->>'name' AS "fighterBName"
-    FROM "Market"
-    WHERE question ILIKE ${prefix} OR question ILIKE ${wordPrefix}
-       OR "fighterA"->>'name' ILIKE ${prefix} OR "fighterA"->>'name' ILIKE ${wordPrefix}
-       OR "fighterB"->>'name' ILIKE ${prefix} OR "fighterB"->>'name' ILIKE ${wordPrefix}
-    ORDER BY "scheduledAt" ASC
+      m.id,
+      m.question,
+      m."fighterA"->>'name' AS "fighterAName",
+      m."fighterB"->>'name' AS "fighterBName",
+      fa.aliases AS "fighterAAliases",
+      fb.aliases AS "fighterBAliases"
+    FROM "Market" m
+    LEFT JOIN "Fighter" fa ON fa.id = m."fighterAId"
+    LEFT JOIN "Fighter" fb ON fb.id = m."fighterBId"
+    WHERE m.question ILIKE ${prefix} OR m.question ILIKE ${wordPrefix}
+       OR m."fighterA"->>'name' ILIKE ${prefix} OR m."fighterA"->>'name' ILIKE ${wordPrefix}
+       OR m."fighterB"->>'name' ILIKE ${prefix} OR m."fighterB"->>'name' ILIKE ${wordPrefix}
+       OR EXISTS (SELECT 1 FROM unnest(fa.aliases) a WHERE a ILIKE ${prefix} OR a ILIKE ${wordPrefix})
+       OR EXISTS (SELECT 1 FROM unnest(fb.aliases) a WHERE a ILIKE ${prefix} OR a ILIKE ${wordPrefix})
+    ORDER BY m."scheduledAt" ASC
     LIMIT ${SUGGEST_LIMIT}
   `;
 
   const items: MarketSuggestion[] = rows.map((row) => {
+    // Canonical names are tried first so the display label stays the
+    // recognized fighter name; an alias match only wins when no canonical
+    // field (question/fighterA/fighterB name) matches the query.
     const candidates = [row.question, row.fighterAName, row.fighterBName];
     const label =
-      candidates.find((text) => matchesPrefix(text, needle)) ?? row.question ?? "";
+      candidates.find((text) => matchesPrefix(text, needle)) ??
+      matchesAnyAlias(row.fighterAAliases, needle) ??
+      matchesAnyAlias(row.fighterBAliases, needle) ??
+      row.question ??
+      "";
     return { id: row.id, label };
   });
 

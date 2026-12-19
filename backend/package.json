@@ -22,6 +22,9 @@
     "db:migrate": "prisma migrate dev",
     "db:generate": "prisma generate",
     "db:seed": "ts-node --transpile-only prisma/seed.ts",
+    "db:seed:small": "ts-node --transpile-only prisma/seed.ts --profile=small",
+    "db:seed:medium": "ts-node --transpile-only prisma/seed.ts --profile=medium",
+    "db:seed:large": "ts-node --transpile-only prisma/seed.ts --profile=large",
     "db:studio": "prisma studio",
     "db:check-drift": "prisma migrate diff --from-migrations prisma/migrations --to-schema-datamodel prisma/schema.prisma --shadow-database-url $SHADOW_DATABASE_URL --exit-code",
     "deps:check": "depcheck --ignores=pino-pretty"

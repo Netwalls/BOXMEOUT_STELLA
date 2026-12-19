@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { db as prisma } from "../db";
 import { getBetsByAddressPaginated, type PaginatedBets } from "./bet.service";
+import { toAtomicString } from "../api/response";
 
 export interface UserProfile {
   address: string;
@@ -290,6 +291,10 @@ function buildActivityQuery(
   `;
 }
 
+/**
+ * Maps a SQL row to the public item. amount and payout are atomic units and
+ * go out as canonical exact strings via toAtomicString (#1740).
+ */
 function toActivityItem(row: ActivityRow): ActivityItem {
   const item: ActivityItem = {
     kind: row.kind,
@@ -298,8 +303,8 @@ function toActivityItem(row: ActivityRow): ActivityItem {
     timestamp: row.ts.toISOString(),
   };
   if (row.side) item.side = row.side as ActivityItem["side"];
-  if (row.amount !== null) item.amount = row.amount;
-  if (row.payout !== null) item.payout = row.payout;
+  if (row.amount !== null) item.amount = toAtomicString(row.amount);
+  if (row.payout !== null) item.payout = toAtomicString(row.payout);
   if (row.reason !== null) item.reason = row.reason;
   return item;
 }

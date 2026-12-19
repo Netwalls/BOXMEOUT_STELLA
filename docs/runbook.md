@@ -337,6 +337,42 @@ Rollback rules for migrations are in [`backend-setup.md`](backend-setup.md#produ
 
 ---
 
+## 8. Worker readiness
+
+Each API process runs the background worker roles listed in `WORKER_ROLES`
+(comma-separated: `resolution`, `webhook`, `retention`). When the variable is unset it
+defaults to `resolution,webhook`. Set `WORKER_ROLES=none` for an API-only deployment
+that runs no workers.
+
+`curl -s localhost:3001/ready` includes a `workers` object:
+
+```json
+{
+  "status": "ok",
+  "checks": { "workers": { "status": "ok" } },
+  "workers": {
+    "status": "healthy",
+    "mode": "workers",
+    "roles": {
+      "resolution": { "state": "running", "since": "2026-12-18T10:00:00.000Z" },
+      "webhook": { "state": "running", "since": "2026-12-18T10:00:00.000Z" }
+    }
+  }
+}
+```
+
+Per-role `state` is `starting`, `running` or `stopped`. The aggregate `workers.status` is:
+
+| Status | Meaning | `/ready` response |
+|---|---|---|
+| `healthy` | Every required role is running, or the deployment is API-only (`mode: "api-only"`) | 200 (no effect) |
+| `starting` | No required role is stopped, but at least one has not started yet | 503, `status: "starting"`, `checks.workers.status: "starting"` |
+| `degraded` | At least one required role is stopped, so its jobs are not being processed | 503, `status: "degraded"`, `checks.workers.status: "error"` |
+
+**Recover a stopped worker:** check the process logs for `Failed to start …` or
+worker connection errors (usually Redis), fix the cause, and restart the process.
+`/ready` returns 200 once every required role reports `running`.
+
 ## Escalation
 
 - **Lag or stall not resolved within 30 minutes:** page the on-call engineer and

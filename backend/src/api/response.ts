@@ -37,6 +37,31 @@ export function ok<T>(res: Response, data: T, options: OkOptions = {}): void {
   res.status(options.status ?? 200).json(body);
 }
 
+/**
+ * Serializes a monetary value in atomic units as a canonical base-10 string (#1740).
+ *
+ * Atomic amounts can exceed Number.MAX_SAFE_INTEGER, so they are never sent as
+ * JSON numbers. Output is an optional leading "-" followed by digits with no
+ * leading zeros. Zero is always "0", never "-0". Negative values are allowed
+ * for signed deltas.
+ *
+ * Numbers must be safe integers. Strings must already be integer literals.
+ * Anything else throws, so a bad value fails loudly instead of being rounded.
+ */
+export function toAtomicString(value: bigint | number | string): string {
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw new RangeError(`atomic amount must be a safe integer, got ${value}`);
+    }
+    return String(value);
+  }
+  if (!/^-?\d+$/.test(value)) {
+    throw new TypeError(`atomic amount must be an integer string, got "${value}"`);
+  }
+  return BigInt(value).toString();
+}
+
 export function fail(
   res: Response,
   status: number,

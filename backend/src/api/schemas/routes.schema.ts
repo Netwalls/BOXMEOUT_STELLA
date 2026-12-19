@@ -18,6 +18,7 @@ export const marketIdParams = z.object({ marketId: idString });
 // ── Users / bets (read) ──────────────────────────────────────────────────────
 export const userBetsQuery = cursorQuerySchema;
 export const pagedQuery = pageQuerySchema;
+export const cursorPagedQuery = cursorQuerySchema;
 
 export const payoutEstimateQuery = z.object({
   market_id: idString,
@@ -67,3 +68,15 @@ export const oracleResultsQuery = z.object({
   page: z.coerce.number().int().positive().default(1),
   pageSize: z.coerce.number().int().positive().max(100).default(20),
 });
+
+// ── Admin: category bulk reorder (write, strict) — B-199 (#1752) ────────────
+export const reorderCategoriesBody = z
+  .object({
+    // Full desired order, most significant first. Duplicate ids are rejected
+    // explicitly below so a client cannot silently split tie-break priority.
+    categoryIds: z.array(idString).min(1).max(500),
+  })
+  .strict()
+  .refine((body) => new Set(body.categoryIds).size === body.categoryIds.length, {
+    message: "categoryIds must not contain duplicates",
+  });
