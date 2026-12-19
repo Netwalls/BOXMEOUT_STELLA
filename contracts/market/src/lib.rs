@@ -985,6 +985,97 @@ impl MarketContract {
         Ok(bet.amount)
     }
 
+    /// Read-only reason explaining why `bet_id` is, or is not, currently
+    /// refund-eligible (C-173).
+    ///
+    /// Mirrors the eligibility checks performed by `claim_refund` without
+    /// requiring authorization or mutating storage, so UIs can decide
+    /// whether to show a refund action before the bettor signs anything.
+    ///
+    /// # Returns
+    ///
+    /// - `RefundEligibility::NotFound` if `bet_id` does not exist.
+    /// - `RefundEligibility::NotCancelled` if the market status is not
+    ///   `Cancelled` and the outcome is not `NoContest`.
+    /// - `RefundEligibility::AlreadyRefunded` if the bet has already been
+    ///   claimed/refunded.
+    /// - `RefundEligibility::Eligible` otherwise.
+    pub fn refund_eligibility(env: Env, bet_id: Bytes) -> RefundEligibility {
+        let bet: Bet = match env.storage().persistent().get(&DataKey::Bet(bet_id.clone())) {
+            Some(b) => b,
+            None => return RefundEligibility::NotFound,
+        };
+        let _ = bet; // existence check only; ownership is not required for a read-only view
+
+        let market = Self::read_market(&env);
+        let is_eligible_status = match market.status {
+            MarketStatus::Cancelled => true,
+            MarketStatus::Resolved => market.outcome == SettledOutcome::NoContest,
+            _ => false,
+        };
+        if !is_eligible_status {
+            return RefundEligibility::NotCancelled;
+        }
+
+        let already_claimed: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Claimed(bet_id))
+            .unwrap_or(false);
+        if already_claimed {
+            return RefundEligibility::AlreadyRefunded;
+        }
+
+        RefundEligibility::Eligible
+    }
+
+    /// Read-only view of the earliest currently applicable claim phase for
+    /// this market, with any known deadline (C-172).
+    ///
+    /// A zero claimable amount is ambiguous to clients: this distinguishes
+    /// "market not yet resolved" from "resolved but still inside the
+    /// dispute window / a dispute is raised" from "claims are available
+    /// now". Purely additive: does not change `claim_winnings` or
+    /// `claim_all` behaviour.
+    pub fn claim_phase(env: Env) -> ClaimPhaseInfo {
+        let market = Self::read_market(&env);
+
+        if market.status != MarketStatus::Resolved {
+            return ClaimPhaseInfo {
+                phase: ClaimPhase::AwaitingResolution,
+                deadline: None,
+            };
+        }
+
+        let dispute_window_end = market.resolved_at + market.dispute_window_sec;
+        let now = env.ledger().timestamp();
+        let dispute_active: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeRaised)
+            .unwrap_or(false);
+
+        if dispute_active {
+            // An active dispute has no fixed resolution time.
+            return ClaimPhaseInfo {
+                phase: ClaimPhase::PendingFinalization,
+                deadline: None,
+            };
+        }
+
+        if now < dispute_window_end {
+            return ClaimPhaseInfo {
+                phase: ClaimPhase::PendingFinalization,
+                deadline: Some(dispute_window_end),
+            };
+        }
+
+        ClaimPhaseInfo {
+            phase: ClaimPhase::Available,
+            deadline: None,
+        }
+    }
+
 
     /// Dispute resolution - allows bettors to challenge submitted market resolutions.
     ///

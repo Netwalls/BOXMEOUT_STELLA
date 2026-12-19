@@ -5,7 +5,10 @@
 //! ============================================================
 use soroban_sdk::{contract, contractimpl, xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol, Vec};
 
+mod types;
+
 use shared::{errors::ContractError, events, types::{MarketInfo, ProtocolConfig}};
+use types::WasmHashChange;
 
 // Storage keys for persistent state
 const ADMIN: &str = "ADMIN";
@@ -25,6 +28,10 @@ const PAUSE_REASON: &str = "PAUSE_REASON";
 // Helper functions for per-market keys (#1191)
 fn market_key(market_id: &Bytes) -> (&'static str, Bytes) {
     ("MARKET", market_id.clone())
+}
+
+fn market_wasm_key(market_id: &Bytes) -> (&'static str, Bytes) {
+    ("MARKET_WASM", market_id.clone())
 }
 
 fn market_by_index_key(index: u64) -> (&'static str, u64) {
@@ -108,11 +115,60 @@ impl MarketFactory {
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), ContractError> {
         Self::require_admin(&env, &admin)?;
+
+        let old_wasm_hash: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&MARKET_WASM_HASH)
+            .ok_or(ContractError::NotInitialized)?;
+
         env.storage()
             .persistent()
             .set(&MARKET_WASM_HASH, &new_wasm_hash);
+
+        // C-165: Record this change in a bounded history so integrators can
+        // trace which deployable market code was selected over time.
+        Self::push_wasm_hash_history(&env, old_wasm_hash, new_wasm_hash.clone());
+
         events::emit_contract_upgraded(&env, new_wasm_hash);
         Ok(())
+    }
+
+    /// Appends a `WasmHashChange` entry to the bounded history, dropping the
+    /// oldest entry once `MAX_WASM_HASH_HISTORY` is exceeded (C-165).
+    fn push_wasm_hash_history(env: &Env, old_hash: BytesN<32>, new_hash: BytesN<32>) {
+        let mut history: Vec<WasmHashChange> = env
+            .storage()
+            .persistent()
+            .get(&WASM_HASH_HISTORY)
+            .unwrap_or(Vec::new(env));
+
+        history.push_back(WasmHashChange {
+            old_hash,
+            new_hash,
+            ledger: env.ledger().sequence(),
+            timestamp: env.ledger().timestamp(),
+        });
+
+        while history.len() > MAX_WASM_HASH_HISTORY {
+            history.remove(0);
+        }
+
+        env.storage().persistent().set(&WASM_HASH_HISTORY, &history);
+    }
+
+    /// Returns the bounded history of Market wasm hash changes made via
+    /// `upgrade_market_wasm`, oldest first, capped at the most recent
+    /// `MAX_WASM_HASH_HISTORY` entries (C-165).
+    ///
+    /// Does not include the hash set at `initialize` time (there is no
+    /// "change" to record then); call `get_market_wasm_hash` for the
+    /// current value.
+    pub fn get_wasm_hash_history(env: Env) -> Vec<WasmHashChange> {
+        env.storage()
+            .persistent()
+            .get(&WASM_HASH_HISTORY)
+            .unwrap_or(Vec::new(&env))
     }
 
     /// Returns the crate version this factory contract was built from (C-122).
@@ -300,6 +356,15 @@ impl MarketFactory {
             .persistent()
             .set(&(key_prefix, key_suffix), &info.clone());
 
+        // C-166: Record the wasm hash this market was actually deployed
+        // with, alongside the registration record. The factory's wasm hash
+        // can change after this market exists (`upgrade_market_wasm`), so
+        // this per-market record stays fixed at the creation-time value.
+        let (wasm_key_prefix, wasm_key_suffix) = market_wasm_key(&market_id);
+        env.storage()
+            .persistent()
+            .set(&(wasm_key_prefix, wasm_key_suffix), &wasm_hash);
+
         // #1191: Store market_id by index for pagination
         let (idx_prefix, idx_suffix) = market_by_index_key(count);
         env.storage()
@@ -322,6 +387,23 @@ impl MarketFactory {
         env.storage()
             .persistent()
             .get(&(key_prefix, key_suffix))
+    }
+
+    /// Returns the Market wasm hash that `market_id` was deployed with at
+    /// creation time (C-166).
+    ///
+    /// This is additive and independent of `get_market_wasm_hash`, which
+    /// reflects the factory's *current* wasm hash for *new* deployments and
+    /// can change via `upgrade_market_wasm` after this market was created.
+    ///
+    /// Returns `None` if `market_id` does not exist, or if it was created
+    /// before this per-market record was introduced (a legacy entry with no
+    /// recorded deploy-time hash).
+    pub fn get_market_wasm_hash_at_creation(env: Env, market_id: Bytes) -> Option<BytesN<32>> {
+        let (wasm_key_prefix, wasm_key_suffix) = market_wasm_key(&market_id);
+        env.storage()
+            .persistent()
+            .get(&(wasm_key_prefix, wasm_key_suffix))
     }
 
     /// Returns a bounded, stably-ordered (creation order) page of all markets
