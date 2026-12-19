@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// Typed lifecycle timeline for a market (C-182).
+///
+/// `created_at` is always known. Every other transition timestamp is `None`
+/// until the corresponding transition has occurred, so indexers can
+/// distinguish "not yet happened" from a real timestamp.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketTimeline {
+    pub market_id: Bytes,
+    pub status: MarketStatus,
+    pub created_at: u64,
+    pub locked_at: Option<u64>,
+    pub resolved_at: Option<u64>,
+    pub finalized_at: Option<u64>,
+    pub cancelled_at: Option<u64>,
+}
+
 #[contracttype]
 pub enum DataKey {
     MarketInfo,
@@ -17,6 +34,12 @@ pub enum DataKey {
     /// Guard flag: set to `true` once `sweep_dust` has been called on this
     /// market. Prevents re-running the dust sweep (C-69 / C-83).
     DustSwept,
+    /// Timestamp of the `Open -> Locked` transition, if it has occurred (C-182).
+    LockedAt,
+    /// Timestamp of the resolution finalization, if it has occurred (C-182).
+    FinalizedAt,
+    /// Timestamp of the cancellation, if it has occurred (C-182).
+    CancelledAt,
 }
 
 #[contract]
@@ -24,11 +47,130 @@ pub struct MarketContract;
 
 #[contractimpl]
 impl MarketContract {
+    /// Reads the stored [`Market`] record, tolerating legacy storage shapes.
+    ///
+    /// Markets created before additive schema changes may be missing fields that
+    /// were introduced later (for example `stake_sum_a` / `stake_sum_b`, which
+    /// back the O(1) dust sweep). Soroban's `#[contracttype]` decoding is
+    /// positional, so a legacy record can fail to decode into the current
+    /// [`Market`] struct. In that case we fall back to reading the raw stored
+    /// value and patching in the documented defaults for the missing additive
+    /// fields, while preserving every original stored value.
+    ///
+    /// Documented defaults for additive fields:
+    /// - `stake_sum_a` / `stake_sum_b`: `0` (no pre-computed winning stake sum
+    ///   was recorded; dust sweep treats the sum as zero, which is the
+    ///   conservative default).
     fn read_market(env: &Env) -> Market {
-        env.storage()
+        let raw: Val = env
+            .storage()
             .persistent()
             .get(&DataKey::MarketInfo)
-            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized))
+            .unwrap_or_else(|| panic_with_error!(env, ContractError::NotInitialized));
+
+        match Market::try_from_val(env, &raw) {
+            Ok(market) => market,
+            Err(_) => Self::decode_legacy_market(env, &raw),
+        }
+    }
+
+    /// Best-effort decode of a legacy `Market` record that predates additive
+    /// schema fields.
+    ///
+    /// Reads the stored map entry-by-entry, keeping every field that is present
+    /// verbatim and substituting the documented default for any missing
+    /// additive field. Panics with `NotInitialized` if the record is not a map
+    /// at all (i.e. genuinely corrupt storage).
+    fn decode_legacy_market(env: &Env, raw: &Val) -> Market {
+        let map: soroban_sdk::Map<Symbol, Val> = soroban_sdk::Map::try_from_val(env, raw)
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+
+        let get_required = |name: &str| -> Val {
+            let key = Symbol::new(env, name);
+            map.get(key.clone())
+                .unwrap_or_else(|| panic_with_error!(env, ContractError::NotInitialized))
+        };
+
+        let get_optional = |name: &str| -> Option<Val> {
+            let key = Symbol::new(env, name);
+            map.get(key)
+        };
+
+        let market_id: Bytes = Bytes::try_from_val(env, &get_required("market_id"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let fighter_a: Fighter = Fighter::try_from_val(env, &get_required("fighter_a"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let fighter_b: Fighter = Fighter::try_from_val(env, &get_required("fighter_b"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let scheduled_at: u64 = u64::try_from_val(env, &get_required("scheduled_at"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let betting_ends_at: u64 = u64::try_from_val(env, &get_required("betting_ends_at"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let created_at: u64 = u64::try_from_val(env, &get_required("created_at"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let created_by: Address = Address::try_from_val(env, &get_required("created_by"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let status: MarketStatus = MarketStatus::try_from_val(env, &get_required("status"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let pool_a: i128 = i128::try_from_val(env, &get_required("pool_a"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let pool_b: i128 = i128::try_from_val(env, &get_required("pool_b"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let total_pool: i128 = i128::try_from_val(env, &get_required("total_pool"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let protocol_fee_bp: u32 = u32::try_from_val(env, &get_required("protocol_fee_bp"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let oracle_address: Address = Address::try_from_val(env, &get_required("oracle_address"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let outcome: SettledOutcome = SettledOutcome::try_from_val(env, &get_required("outcome"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let fee_collector_address: Address =
+            Address::try_from_val(env, &get_required("fee_collector_address"))
+                .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let resolved_at: u64 = u64::try_from_val(env, &get_required("resolved_at"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let dispute_window_sec: u64 = u64::try_from_val(env, &get_required("dispute_window_sec"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let treasury: Address = Address::try_from_val(env, &get_required("treasury"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+        let bet_token: Address = Address::try_from_val(env, &get_required("bet_token"))
+            .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized));
+
+        // Additive fields: default to 0 when absent from a legacy record.
+        let stake_sum_a: i128 = match get_optional("stake_sum_a") {
+            Some(v) => i128::try_from_val(env, &v)
+                .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized)),
+            None => 0,
+        };
+        let stake_sum_b: i128 = match get_optional("stake_sum_b") {
+            Some(v) => i128::try_from_val(env, &v)
+                .unwrap_or_else(|_| panic_with_error!(env, ContractError::NotInitialized)),
+            None => 0,
+        };
+
+        Market {
+            market_id,
+            fighter_a,
+            fighter_b,
+            scheduled_at,
+            betting_ends_at,
+            created_at,
+            created_by,
+            status,
+            pool_a,
+            pool_b,
+            total_pool,
+            protocol_fee_bp,
+            oracle_address,
+            outcome,
+            fee_collector_address,
+            resolved_at,
+            dispute_window_sec,
+            treasury,
+            bet_token,
+            stake_sum_a,
+            stake_sum_b,
+        }
     }
 
     fn write_market(env: &Env, market: &Market) {
@@ -337,6 +479,9 @@ impl MarketContract {
 
         market.status = MarketStatus::Cancelled;
         Self::write_market(&env, &market);
+        env.storage()
+            .persistent()
+            .set(&DataKey::CancelledAt, &Some(env.ledger().timestamp()));
 
         events::emit_market_cancelled(
             &env,
@@ -387,6 +532,9 @@ impl MarketContract {
         // Cancel the market, enabling refunds for all bettors
         market.status = MarketStatus::Cancelled;
         Self::write_market(&env, &market);
+        env.storage()
+            .persistent()
+            .set(&DataKey::CancelledAt, &Some(now));
 
         events::emit_market_cancelled(
             &env,
@@ -432,6 +580,9 @@ impl MarketContract {
 
         market.status = MarketStatus::Locked;
         Self::write_market(&env, &market);
+        env.storage()
+            .persistent()
+            .set(&DataKey::LockedAt, &Some(now));
 
         events::emit_market_locked(&env, market_id_to_u64(&market.market_id), now);
         Ok(())
@@ -470,11 +621,7 @@ impl MarketContract {
             return Err(ContractError::InvalidOracleSignature);
         }
 
-        let mut market: Market = env
-            .storage()
-            .persistent()
-            .get(&DataKey::MarketInfo)
-            .ok_or(ContractError::NotInitialized)?;
+        let mut market = Self::read_market(&env);
 
         if market.status != MarketStatus::Locked {
             return Err(ContractError::InvalidMarketStatus);
@@ -501,6 +648,11 @@ impl MarketContract {
         env.storage()
             .persistent()
             .set(&DataKey::MarketInfo, &market);
+        if market.status == MarketStatus::Cancelled {
+            env.storage()
+                .persistent()
+                .set(&DataKey::CancelledAt, &Some(resolution_time));
+        }
 
         let market_id_u64 = market_id_to_u64(&market.market_id);
         if winning_pool_empty {
@@ -551,11 +703,7 @@ impl MarketContract {
             return Err(ContractError::NotYourBet);
         }
 
-        let market: Market = env
-            .storage()
-            .persistent()
-            .get(&DataKey::MarketInfo)
-            .ok_or(ContractError::NotInitialized)?;
+        let market = Self::read_market(&env);
         if market.status != MarketStatus::Resolved {
             return Err(ContractError::InvalidMarketStatus);
         }
@@ -1149,10 +1297,15 @@ impl MarketContract {
             }
         }
 
+        let finalized_at = env.ledger().timestamp();
+        env.storage()
+            .persistent()
+            .set(&DataKey::FinalizedAt, &Some(finalized_at));
+
         events::emit_resolution_finalized(
             &env,
             market_id_to_u64(&market.market_id),
-            env.ledger().timestamp(),
+            finalized_at,
         );
         Ok(())
     }
@@ -1225,6 +1378,58 @@ impl MarketContract {
             }
         }
         bets
+    }
+
+    /// Returns a stable page of bets placed by `bettor` in this market.
+    ///
+    /// Read-only — does not modify state. Bets are kept in creation order
+    /// (the order in which they were placed), so a given `offset` always
+    /// refers to the same bet across calls as long as no new bets are added
+    /// before it. Use together with [`get_bets_by_address`] when the full
+    /// collection is still needed.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The Soroban execution environment.
+    /// * `bettor` - Address whose bets should be retrieved.
+    /// * `offset` - Zero-based index into the bettor's bet-creation order to start from.
+    /// * `limit` - Maximum number of bets to return in this page.
+    ///
+    /// # Returns
+    ///
+    /// Returns a [`Vec<Bet>`] of at most `limit` bets starting at `offset`.
+    /// Returns an empty `Vec` if `bettor` has no bets, or if `offset` is at or
+    /// past the end of the bettor's bets.
+    pub fn get_bets_by_address_paginated(
+        env: Env,
+        bettor: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<Bet> {
+        let bet_ids: Vec<Bytes> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::BetsByAddr(bettor))
+            .unwrap_or(Vec::new(&env));
+
+        let mut page = Vec::new(&env);
+        if limit == 0 {
+            return page;
+        }
+
+        let total = bet_ids.len();
+        if offset >= total {
+            return page;
+        }
+
+        let end = offset.saturating_add(limit).min(total);
+        for i in offset..end {
+            let id = bet_ids.get(i).unwrap();
+            if let Some(bet) = env.storage().persistent().get(&DataKey::Bet(id)) {
+                page.push_back(bet);
+            }
+        }
+        page
     }
 
     /// Estimates the payout for a bet based on current pool sizes.
@@ -1398,6 +1603,161 @@ impl MarketContract {
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized));
         (market.pool_a, market.pool_b, market.total_pool)
     }
+
+    /// Returns the typed lifecycle timeline for this market (C-182).
+    ///
+    /// Read-only — does not modify state. Exposes the known lifecycle transition
+    /// timestamps and explicitly represents missing values as `None`, so indexers
+    /// can verify derived projections against direct on-chain timestamps.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The Soroban execution environment.
+    ///
+    /// # Returns
+    ///
+    /// Returns a [`MarketTimeline`] with `created_at` always populated and the
+    /// remaining transition timestamps populated only when the corresponding
+    /// transition has occurred.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the market has not been initialized.
+    pub fn get_market_timeline(env: Env) -> MarketTimeline {
+        let market = Self::read_market(&env);
+
+        let locked_at: Option<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LockedAt)
+            .unwrap_or(None);
+        let resolved_at: Option<u64> = if market.resolved_at > 0 {
+            Some(market.resolved_at)
+        } else {
+            None
+        };
+        let finalized_at: Option<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::FinalizedAt)
+            .unwrap_or(None);
+        let cancelled_at: Option<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CancelledAt)
+            .unwrap_or(None);
+
+        MarketTimeline {
+            market_id: market.market_id,
+            status: market.status,
+            created_at: market.created_at,
+            locked_at,
+            resolved_at,
+            finalized_at,
+            cancelled_at,
+        }
+    }
 }
 
 // ─── TESTS ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+    use soroban_sdk::testutils::Ledger;
+    use soroban_sdk::{testutils::Address as _, Env};
+
+    fn setup_market(env: &Env) -> (Address, Address, Address, Address) {
+        let contract_id = env.register(MarketContract, ());
+        let client = MarketContractClient::new(env, &contract_id);
+
+        let factory = Address::generate(env);
+        let oracle = Address::generate(env);
+        let fee_collector = Address::generate(env);
+        let treasury = Address::generate(env);
+        let bet_token = Address::generate(env);
+
+        env.ledger().set_timestamp(1_000);
+        client.initialize(
+            &Bytes::from_array(env, &[1u8; 32]),
+            &Fighter {
+                name: String::from_str(env, "A"),
+                record: String::from_str(env, "0-0"),
+            },
+            &Fighter {
+                name: String::from_str(env, "B"),
+                record: String::from_str(env, "0-0"),
+            },
+            &2_000u64,
+            &1_500u64,
+            &oracle,
+            &factory,
+            &200u32,
+            &fee_collector,
+            &100u64,
+            &treasury,
+            &bet_token,
+        );
+
+        (contract_id, factory, oracle, fee_collector)
+    }
+
+    #[test]
+    fn timeline_newly_created_market_only_created_at_known() {
+        let env = Env::default();
+        let (contract_id, _factory, _oracle, _fee_collector) = setup_market(&env);
+        let client = MarketContractClient::new(&env, &contract_id);
+
+        let timeline = client.get_market_timeline();
+        assert_eq!(timeline.created_at, 1_000);
+        assert_eq!(timeline.locked_at, None);
+        assert_eq!(timeline.resolved_at, None);
+        assert_eq!(timeline.finalized_at, None);
+        assert_eq!(timeline.cancelled_at, None);
+        assert_eq!(timeline.status, MarketStatus::Open);
+    }
+
+    #[test]
+    fn timeline_finalized_market_records_all_transitions() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (contract_id, _factory, oracle, _fee_collector) = setup_market(&env);
+        let client = MarketContractClient::new(&env, &contract_id);
+
+        env.ledger().set_timestamp(1_600);
+        client.lock_market(&oracle);
+
+        env.ledger().set_timestamp(2_100);
+        client.resolve_market(&oracle, &Outcome::FighterA);
+
+        env.ledger().set_timestamp(2_300);
+        client.finalize_resolution(&None);
+
+        let timeline = client.get_market_timeline();
+        assert_eq!(timeline.created_at, 1_000);
+        assert_eq!(timeline.locked_at, Some(1_600));
+        assert_eq!(timeline.resolved_at, Some(2_100));
+        assert_eq!(timeline.finalized_at, Some(2_300));
+        assert_eq!(timeline.cancelled_at, None);
+        assert_eq!(timeline.status, MarketStatus::Resolved);
+    }
+
+    #[test]
+    fn timeline_cancelled_market_records_created_and_cancelled() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (contract_id, _factory, _oracle, _fee_collector) = setup_market(&env);
+        let client = MarketContractClient::new(&env, &contract_id);
+
+        env.ledger().set_timestamp(1_200);
+        client.cancel_market(&_factory);
+
+        let timeline = client.get_market_timeline();
+        assert_eq!(timeline.created_at, 1_000);
+        assert_eq!(timeline.cancelled_at, Some(1_200));
+        assert_eq!(timeline.locked_at, None);
+        assert_eq!(timeline.resolved_at, None);
+        assert_eq!(timeline.finalized_at, None);
+        assert_eq!(timeline.status, MarketStatus::Cancelled);
+    }
+}

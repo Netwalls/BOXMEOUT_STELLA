@@ -479,6 +479,63 @@
         }
       }
 
+    },
+    "examples": {
+      "ValidationErrorExample": {
+        "summary": "Recoverable: fix the request and retry immediately",
+        "description": "400 VALIDATION_ERROR. `details` carries field-level errors (from zod's `.flatten()` for schema-validated routes). Clients should surface `details` to the user and resubmit — no backoff needed.",
+        "value": {
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Validation failed",
+            "details": {
+              "fieldErrors": {
+                "amount": [
+                  "must be a positive integer"
+                ]
+              },
+              "formErrors": []
+            },
+            "requestId": "req_7f3c1a9e2b"
+          }
+        }
+      },
+      "InvalidStateExample": {
+        "summary": "Recoverable: market/resource no longer accepts this action",
+        "description": "409 INVALID_STATE, e.g. a market that is Locked/Resolved/Cancelled when the caller expected Open. Recovery is to refetch the resource (GET /api/markets/:id) and stop retrying the same write.",
+        "value": {
+          "error": {
+            "code": "INVALID_STATE",
+            "message": "Market cannot be cancelled from status Resolved",
+            "requestId": "req_9c2b7e4a10"
+          }
+        }
+      },
+      "RateLimitedExample": {
+        "summary": "Recoverable: back off and retry after Retry-After",
+        "description": "429 RATE_LIMITED. The `Retry-After` header (seconds) and `error.details.retryAfter` carry the same value — wait at least that long before retrying the identical request.",
+        "value": {
+          "error": {
+            "code": "RATE_LIMITED",
+            "message": "Too many requests",
+            "details": {
+              "retryAfter": 60
+            },
+            "requestId": "req_3a8d5f12c7"
+          }
+        }
+      },
+      "ServiceUnavailableExample": {
+        "summary": "Recoverable: temporary backend/dependency outage",
+        "description": "503 SERVICE_UNAVAILABLE (or RATE_LIMIT_UNAVAILABLE when the rate limiter's own store, e.g. Redis, is down). Safe to retry with backoff; also carries `Retry-After` when the server knows a minimum wait.",
+        "value": {
+          "error": {
+            "code": "SERVICE_UNAVAILABLE",
+            "message": "Service temporarily unavailable",
+            "requestId": "req_1e6b4c8d93"
+          }
+        }
+      }
     }
   },
   "paths": {

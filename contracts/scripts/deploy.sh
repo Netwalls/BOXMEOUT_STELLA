@@ -19,7 +19,13 @@
 #                        without it.
 #   --validate-only      Run the validation stage (tools, CLI, network, identity)
 #                        and exit without building or deploying.
+#   --compare            Read-only drift check: compare the local manifest
+#                        (contracts/deployments/<network>.json) against the
+#                        deployed contracts on the network. Nothing is built,
+#                        uploaded or deployed. Exit status: 0 = match,
+#                        3 = missing records, 4 = mismatched records.
 #   -h, --help           Show this help.
+=======
 #
 # Environment:
 #   BET_TOKEN_ID         Token contract (C...) used for bets. Defaults to the
@@ -61,6 +67,8 @@ NETWORK=""
 IDENTITY="${BOXMEOUT_ADMIN_IDENTITY:-boxmeout-admin}"
 CONFIRM_MAINNET=0
 VALIDATE_ONLY=0
+COMPARE_ONLY=0
+=======
 
 usage() {
   sed -n '3,46p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -76,7 +84,9 @@ while [[ $# -gt 0 ]]; do
     --identity=*)      IDENTITY="${1#*=}"; shift ;;
     --confirm-mainnet) CONFIRM_MAINNET=1; shift ;;
     --validate-only)   VALIDATE_ONLY=1; shift ;;
+    --compare)         COMPARE_ONLY=1; shift ;;
     -h|--help)         usage; exit 0 ;;
+=======
     *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -114,18 +124,168 @@ if [[ -z "$NETWORK" ]]; then
 fi
 load_network "$NETWORK"
 
-if [[ "$NETWORK" == "mainnet" && "$CONFIRM_MAINNET" -ne 1 ]]; then
+if [[ "$NETWORK" == "mainnet" && "$CONFIRM_MAINNET" -ne 1 && "$COMPARE_ONLY" -ne 1 ]]; then
   echo "ERROR: deploying to mainnet requires --confirm-mainnet." >&2
   exit 2
 fi
+=======
 
 # Shared flags for every network-facing Stellar CLI call. The passphrase and
 # RPC URL come from the table, so the CLI never guesses the network.
 NET_FLAGS=(--rpc-url "$NET_RPC_URL" --network-passphrase "$NET_PASSPHRASE")
 
+# ─── COMPARE (READ-ONLY) ──────────────────────────────────────────────────────
+# Compares the local manifest against deployed state without deploying.
+# Exit status: 0 = match, 3 = missing records, 4 = mismatched records.
+#
+# Test hook: if BOXMEOUT_COMPARE_STUB points at an executable, it is invoked as
+#   "$BOXMEOUT_COMPARE_STUB" <kind> <contract-id>
+# where <kind> is one of: network, contract, wasm. Its stdout is used in place
+# of the Stellar CLI response, so the comparison logic can be tested without a
+# network. A non-zero exit from the stub means "record not found".
+
+run_compare() {
+  local manifest="$DEPLOY_DIR/$NETWORK.json"
+  local missing=0 mismatched=0
+
+  echo "==> Comparing local manifest with deployed state ($NETWORK)"
+
+  if [[ ! -f "$manifest" ]]; then
+    echo "MISSING: manifest $manifest does not exist." >&2
+    exit 3
+  fi
+
+  if ! command -v jq &>/dev/null; then
+    echo "ERROR: 'jq' is not installed or not in PATH." >&2
+    exit 1
+  fi
+
+  local cli=""
+  if command -v stellar &>/dev/null; then
+    cli="stellar"
+  elif command -v soroban &>/dev/null; then
+    cli="soroban"
+  fi
+
+  local stub="${BOXMEOUT_COMPARE_STUB:-}"
+  if [[ -z "$stub" && -z "$cli" ]]; then
+    echo "ERROR: no Stellar CLI found. Install stellar-cli 28.x (provides 'stellar')." >&2
+    exit 1
+  fi
+
+  # query <kind> <contract-id> — prints the CLI response, or fails if absent.
+  query() {
+    local kind="$1" id="${2:-}"
+    if [[ -n "$stub" ]]; then
+      "$stub" "$kind" "$id"
+    else
+      case "$kind" in
+        network)
+          "$cli" network ls --output json 2>/dev/null ;;
+        contract)
+          "$cli" contract info --id "$id" "${NET_FLAGS[@]}" 2>/dev/null ;;
+        wasm)
+          "$cli" contract info --id "$id" "${NET_FLAGS[@]}" 2>/dev/null ;;
+      esac
+    fi
+  }
+
+  # ── network ──
+  local local_network local_passphrase
+  local_network="$(jq -r '.network // empty' "$manifest")"
+  local_passphrase="$(jq -r '.networkPassphrase // empty' "$manifest")"
+
+  if [[ "$local_network" != "$NETWORK" ]]; then
+    echo "MISMATCH network: manifest='$local_network' expected='$NETWORK'"
+    mismatched=$((mismatched + 1))
+  else
+    echo "OK       network: $local_network"
+  fi
+
+  local net_resp
+  if net_resp="$(query network "")"; then
+    if [[ -n "$local_passphrase" ]] && ! grep -qF -- "$local_passphrase" <<<"$net_resp"; then
+      echo "MISMATCH network passphrase: manifest='$local_passphrase' not found in deployed network list"
+      mismatched=$((mismatched + 1))
+    else
+      echo "OK       network passphrase: $local_passphrase"
+    fi
+  else
+    echo "MISSING  network: no deployed network record returned by CLI"
+    missing=$((missing + 1))
+  fi
+
+  # ── contract addresses ──
+  local key id deployed
+  for key in treasury marketFactory; do
+    id="$(jq -r --arg k "$key" '.contracts[$k] // empty' "$manifest")"
+    if [[ -z "$id" ]]; then
+      echo "MISSING  contract $key: not recorded in manifest"
+      missing=$((missing + 1))
+      continue
+    fi
+    if deployed="$(query contract "$id")"; then
+      if grep -qF -- "$id" <<<"$deployed"; then
+        echo "OK       contract $key: $id"
+      else
+        echo "MISMATCH contract $key: manifest='$id' deployed='$(tr -d '\n' <<<"$deployed")'"
+        mismatched=$((mismatched + 1))
+      fi
+    else
+      echo "MISSING  contract $key: $id not found on network"
+      missing=$((missing + 1))
+    fi
+  done
+
+  # ── WASM references ──
+  local wasm_key wasm_hash wasm_resp
+  for wasm_key in market treasury marketFactory; do
+    wasm_hash="$(jq -r --arg k "$wasm_key" '.wasmHashes[$k] // empty' "$manifest")"
+    if [[ -z "$wasm_hash" ]]; then
+      echo "MISSING  wasm $wasm_key: no hash recorded in manifest"
+      missing=$((missing + 1))
+      continue
+    fi
+    case "$wasm_key" in
+      treasury)    id="$(jq -r '.contracts.treasury // empty' "$manifest")" ;;
+      marketFactory) id="$(jq -r '.contracts.marketFactory // empty' "$manifest")" ;;
+      *)           id="" ;;
+    esac
+    if wasm_resp="$(query wasm "$id")"; then
+      if grep -qF -- "$wasm_hash" <<<"$wasm_resp"; then
+        echo "OK       wasm $wasm_key: $wasm_hash"
+      else
+        echo "MISMATCH wasm $wasm_key: manifest='$wasm_hash' deployed='$(tr -d '\n' <<<"$wasm_resp")'"
+        mismatched=$((mismatched + 1))
+      fi
+    else
+      echo "MISSING  wasm $wasm_key: $wasm_hash not found on network"
+      missing=$((missing + 1))
+    fi
+  done
+
+  echo ""
+  echo "==> Compare summary: $missing missing, $mismatched mismatched"
+  if [[ "$mismatched" -gt 0 ]]; then
+    echo "RESULT: MISMATCH"
+    exit 4
+  elif [[ "$missing" -gt 0 ]]; then
+    echo "RESULT: MISSING"
+    exit 3
+  else
+    echo "RESULT: MATCH"
+    exit 0
+  fi
+}
+
+if [[ "$COMPARE_ONLY" -eq 1 ]]; then
+  run_compare
+fi
+
 # ─── VALIDATION ───────────────────────────────────────────────────────────────
 
 echo "==> Validating environment for network: $NETWORK"
+=======
 
 # The Stellar CLI binary is resolved once and every call uses $STELLAR_CLI.
 # CI installs stellar-cli, which ships the `stellar` binary.
