@@ -1,8 +1,17 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Market, MarketStatus } from "@/lib/api";
+import { TIME_ZONE_MODES, TIME_ZONE_MODE_LABELS, TimeZoneMode } from "@/lib/eventTime";
 import MarketCard from "./MarketCard";
 import { LoadingSkeleton } from "./LoadingSkeleton";
+import { UpcomingSchedule } from "./UpcomingSchedule";
+
+export type MarketListView = "cards" | "schedule";
+
+const VIEW_LABELS: Record<MarketListView, string> = {
+  cards: "Cards",
+  schedule: "Upcoming schedule",
+};
 
 export interface MarketListProps {
   markets: Market[];
@@ -48,6 +57,14 @@ export function MarketList({
   onClearWatchlist,
 }: MarketListProps): JSX.Element {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const [localTzMode, setLocalTzMode] = useState<TimeZoneMode>("local");
+  const [view, setView] = useState<MarketListView>(defaultView);
+  const tzMode = timeZoneMode ?? localTzMode;
+
+  function changeTzMode(mode: TimeZoneMode) {
+    if (timeZoneMode === undefined) setLocalTzMode(mode);
+    onTimeZoneModeChange?.(mode);
+  }
 
   // Load the next page when the bottom sentinel scrolls into view.
   useEffect(() => {
@@ -136,6 +153,21 @@ export function MarketList({
           />
         ))}
       </div>
+
+      {view === "schedule" ? (
+        <UpcomingSchedule markets={filtered} timeZoneMode={tzMode} now={now} />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {filtered.map((m) => (
+            <MarketCard
+              key={m.id}
+              market={m}
+              showOdds={m.status === "Open"}
+              timeZoneMode={tzMode}
+            />
+          ))}
+        </div>
+      )}
 
       {/* Infinite-scroll sentinel + bottom loading indicator */}
       <div ref={sentinelRef} className="flex justify-center py-6" aria-live="polite">

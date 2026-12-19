@@ -41,6 +41,8 @@ export interface Bet {
   placedAt: string;
   claimed: boolean;
   payout: string | null;
+  /** Hash of the claim/refund transaction that settled this bet; absent on legacy rows. */
+  settlementTxHash?: string | null;
 }
 
 export interface MarketStats {
@@ -176,6 +178,9 @@ const betSchema = z.object({
   placedAt: z.string(),
   claimed: z.boolean(),
   payout: bigintString.nullable(),
+  // Format is checked at render time (isValidTxHash) so one bad hash can't
+  // fail the whole portfolio response.
+  settlementTxHash: z.string().nullable().optional(),
 }) satisfies z.ZodType<Bet>;
 
 const marketStatsSchema = z.object({
