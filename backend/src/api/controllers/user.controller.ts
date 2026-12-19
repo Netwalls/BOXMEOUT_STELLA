@@ -1,8 +1,9 @@
 import { Request, Response } from "express";
+import { config } from "../../config";
 import * as userService from "../../services/user.service";
 import { cursorMeta, cursorQuerySchema } from "../schemas/pagination";
+import { buildUpdateUserSchema } from "../schemas/user.schema";
 import { ok, fail } from "../response";
-import { cursorQuerySchema } from "../schemas/pagination";
 
 /**
  * GET /api/users/:address
@@ -92,6 +93,10 @@ export async function getUserBetsHandler(req: Request, res: Response): Promise<v
  * Unified feed of bets placed, winnings claimed, refunds claimed and disputes
  * raised, newest first. Query: ?cursor=&limit= (limit max 100).
  * An empty address returns an empty page. A malformed cursor returns 400.
+ *
+ * Serialization (#1740): `amount` and `payout` are atomic units and are always
+ * canonical base-10 strings, never JSON numbers, because values can exceed the
+ * JavaScript safe integer range. Zero is "0". Signed deltas keep a leading "-".
  */
 export async function getUserActivityHandler(req: Request, res: Response): Promise<void> {
   const parsed = cursorQuerySchema.safeParse(req.query);
