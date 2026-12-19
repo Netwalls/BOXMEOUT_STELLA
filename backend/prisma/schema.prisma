@@ -107,6 +107,8 @@ model Fighter {
   id          String   @id @default(uuid())
   slug        String   @unique
   name        String
+  /// Alternate names/nicknames a fighter may be searched under (bounded list, canonical `name` stays the display name).
+  aliases     String[] @default([])
   record      String   @default("")
   nationality String   @default("")
   weightClass String
