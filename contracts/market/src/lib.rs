@@ -39,7 +39,10 @@ use shared::{events, errors::ContractError, market_id_to_u64};
 use soroban_sdk::{
     contract, contractimpl, contracttype, Address, Bytes, Env, IntoVal, String, Symbol, Vec,
 };
-use types::{Bet, BetSide, Fighter, Market, MarketStatus, Outcome, ProtocolConfig, SettledOutcome};
+use types::{
+    Bet, BetSide, Fighter, Market, MarketRules, MarketStatus, Outcome, ProtocolConfig,
+    SettledOutcome,
+};
 
 // ─── STORAGE KEYS ─────────────────────────────────────────────────────────────
 // DataKey::MarketInfo     -> Market
@@ -64,6 +67,10 @@ pub const CLAIM_WINDOW_SEC: u64 = 30 * 24 * 60 * 60;
 /// cost; a bettor cannot stuff an arbitrarily large blob into storage via the
 /// dispute flow (C-83).
 pub const MAX_DISPUTE_REASON_LEN: u32 = 512;
+
+/// Maximum number of bet IDs accepted in a single `get_bets_batch` call
+/// (C-170). Keeps the read's cost bounded regardless of caller input size.
+pub const MAX_BATCH_SIZE: u32 = 50;
 
 #[contracttype]
 pub enum DataKey {
@@ -149,6 +156,28 @@ impl MarketContract {
     /// Delegates to `shared::payout` (#1584).
     fn pro_rata_payout(bettor_stake: i128, net: i128, winning_pool: i128) -> i128 {
         shared::payout::pro_rata_payout(bettor_stake, net, winning_pool)
+    }
+
+    /// Records the ledger sequence number of the first successful settlement
+    /// (claim or refund) for `bet_id` (C-174). Called once per bet, right
+    /// after the `Claimed` flag is set, so it is written exactly once and
+    /// never overwritten by a later (rejected) settlement attempt.
+    fn record_first_settlement(env: &Env, bet_id: &Bytes) {
+        let key = DataKey::FirstSettledLedger(bet_id.clone());
+        if !env.storage().persistent().has(&key) {
+            env.storage()
+                .persistent()
+                .set(&key, &env.ledger().sequence());
+        }
+    }
+
+    /// Returns the ledger sequence number at which `bet_id` was first
+    /// successfully settled (claimed or refunded), or `None` if it has never
+    /// been settled (C-174).
+    pub fn first_settled_ledger(env: Env, bet_id: Bytes) -> Option<u32> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::FirstSettledLedger(bet_id))
     }
 
     /// Called by MarketFactory immediately after contract deployment.
@@ -673,6 +702,7 @@ impl MarketContract {
 
         // Mark claimed BEFORE any transfer (re-entrancy guard).
         env.storage().persistent().set(&DataKey::Claimed(bet_id.clone()), &true);
+        Self::record_first_settlement(&env, &bet_id);
 
         // Transfer payout from Treasury to bettor (issue #1179)
         if payout > 0 {
@@ -765,6 +795,7 @@ impl MarketContract {
 
             // Mark claimed BEFORE any transfer (re-entrancy guard).
             env.storage().persistent().set(&DataKey::Claimed(bet_id.clone()), &true);
+            Self::record_first_settlement(&env, &bet_id);
             total = total
                 .checked_add(pro_rata_payout(bet.amount, net, winning_pool))
                 .ok_or(ContractError::InvalidMarketStatus)?;
@@ -920,6 +951,7 @@ impl MarketContract {
         env.storage()
             .persistent()
             .set(&DataKey::Claimed(bet_id.clone()), &true);
+        Self::record_first_settlement(&env, &bet_id);
 
         // Transfer refund from Treasury to bettor (issue #1180)
         let treasury_addr = market.treasury.clone();
@@ -951,6 +983,97 @@ impl MarketContract {
         events::emit_refund_claimed(&env, market_id_to_u64(&market.market_id), bettor, bet_id, bet.amount);
 
         Ok(bet.amount)
+    }
+
+    /// Read-only reason explaining why `bet_id` is, or is not, currently
+    /// refund-eligible (C-173).
+    ///
+    /// Mirrors the eligibility checks performed by `claim_refund` without
+    /// requiring authorization or mutating storage, so UIs can decide
+    /// whether to show a refund action before the bettor signs anything.
+    ///
+    /// # Returns
+    ///
+    /// - `RefundEligibility::NotFound` if `bet_id` does not exist.
+    /// - `RefundEligibility::NotCancelled` if the market status is not
+    ///   `Cancelled` and the outcome is not `NoContest`.
+    /// - `RefundEligibility::AlreadyRefunded` if the bet has already been
+    ///   claimed/refunded.
+    /// - `RefundEligibility::Eligible` otherwise.
+    pub fn refund_eligibility(env: Env, bet_id: Bytes) -> RefundEligibility {
+        let bet: Bet = match env.storage().persistent().get(&DataKey::Bet(bet_id.clone())) {
+            Some(b) => b,
+            None => return RefundEligibility::NotFound,
+        };
+        let _ = bet; // existence check only; ownership is not required for a read-only view
+
+        let market = Self::read_market(&env);
+        let is_eligible_status = match market.status {
+            MarketStatus::Cancelled => true,
+            MarketStatus::Resolved => market.outcome == SettledOutcome::NoContest,
+            _ => false,
+        };
+        if !is_eligible_status {
+            return RefundEligibility::NotCancelled;
+        }
+
+        let already_claimed: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Claimed(bet_id))
+            .unwrap_or(false);
+        if already_claimed {
+            return RefundEligibility::AlreadyRefunded;
+        }
+
+        RefundEligibility::Eligible
+    }
+
+    /// Read-only view of the earliest currently applicable claim phase for
+    /// this market, with any known deadline (C-172).
+    ///
+    /// A zero claimable amount is ambiguous to clients: this distinguishes
+    /// "market not yet resolved" from "resolved but still inside the
+    /// dispute window / a dispute is raised" from "claims are available
+    /// now". Purely additive: does not change `claim_winnings` or
+    /// `claim_all` behaviour.
+    pub fn claim_phase(env: Env) -> ClaimPhaseInfo {
+        let market = Self::read_market(&env);
+
+        if market.status != MarketStatus::Resolved {
+            return ClaimPhaseInfo {
+                phase: ClaimPhase::AwaitingResolution,
+                deadline: None,
+            };
+        }
+
+        let dispute_window_end = market.resolved_at + market.dispute_window_sec;
+        let now = env.ledger().timestamp();
+        let dispute_active: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeRaised)
+            .unwrap_or(false);
+
+        if dispute_active {
+            // An active dispute has no fixed resolution time.
+            return ClaimPhaseInfo {
+                phase: ClaimPhase::PendingFinalization,
+                deadline: None,
+            };
+        }
+
+        if now < dispute_window_end {
+            return ClaimPhaseInfo {
+                phase: ClaimPhase::PendingFinalization,
+                deadline: Some(dispute_window_end),
+            };
+        }
+
+        ClaimPhaseInfo {
+            phase: ClaimPhase::Available,
+            deadline: None,
+        }
     }
 
 
@@ -1988,5 +2111,164 @@ mod tests {
         set_time(&ctx.env, 10_000_000);
         ctx.client.sweep_dust(&ctx.market_id);
         ctx.client.sweep_dust(&ctx.market_id);
+    }
+
+    // ─── C-174: first-settlement ledger tracking ──────────────────────────────
+
+    #[test]
+    fn test_first_settled_ledger_recorded_on_claim_winnings() {
+        let (ctx, bettor, bet_id) = resolved_ctx(Outcome::FighterA);
+
+        // Nothing settled yet.
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), None);
+
+        ctx.env.ledger().with_mut(|li| li.sequence_number = 777);
+        ctx.client.claim_winnings(&bettor, &bet_id);
+
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), Some(777));
+    }
+
+    #[test]
+    fn test_first_settled_ledger_recorded_on_claim_refund() {
+        let ctx = setup();
+        let bettor = Address::generate(&ctx.env);
+        let bet_id = ctx.client.place_bet(&bettor, &BetSide::FighterA, &600);
+        ctx.client.cancel_market(&ctx.admin);
+
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), None);
+
+        ctx.env.ledger().with_mut(|li| li.sequence_number = 42);
+        ctx.client.claim_refund(&bettor, &bet_id);
+
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), Some(42));
+    }
+
+    #[test]
+    fn test_first_settled_ledger_is_not_overwritten_by_later_attempts() {
+        let (ctx, bettor, bet_id) = resolved_ctx(Outcome::FighterA);
+
+        ctx.env.ledger().with_mut(|li| li.sequence_number = 100);
+        ctx.client.claim_winnings(&bettor, &bet_id);
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), Some(100));
+
+        // A second attempt is rejected (AlreadyClaimed) and must not move the
+        // recorded ledger sequence forward.
+        ctx.env.ledger().with_mut(|li| li.sequence_number = 999);
+        let res = ctx.client.try_claim_winnings(&bettor, &bet_id);
+        assert!(res.is_err());
+        assert_eq!(ctx.client.first_settled_ledger(&bet_id), Some(100));
+    }
+
+    // ─── C-177: individual vs batch payout consistency ────────────────────────
+
+    #[test]
+    fn test_claim_all_total_matches_sum_of_individual_claim_winnings() {
+        // Market A: two bettors on the winning side each claim individually.
+        let ctx_a = setup();
+        let bettor1 = Address::generate(&ctx_a.env);
+        let bettor2 = Address::generate(&ctx_a.env);
+        let bet1 = ctx_a.client.place_bet(&bettor1, &BetSide::FighterA, &500);
+        let bet2 = ctx_a.client.place_bet(&bettor2, &BetSide::FighterA, &777);
+        ctx_a.client.place_bet(&Address::generate(&ctx_a.env), &BetSide::FighterB, &300);
+        set_time(&ctx_a.env, BETTING_ENDS_AT);
+        ctx_a.client.lock_market(&ctx_a.oracle);
+        set_time(&ctx_a.env, SCHEDULED_AT);
+        ctx_a.client.resolve_market(&ctx_a.oracle, &Outcome::FighterA);
+
+        let individual_total =
+            ctx_a.client.claim_winnings(&bettor1, &bet1) + ctx_a.client.claim_winnings(&bettor2, &bet2);
+
+        // Market B: identical bets, but bettor2 claims everything they own via
+        // claim_all while bettor1 still claims individually; the two totals
+        // for the whole winning side must agree.
+        let ctx_b = setup();
+        let bettor1_b = Address::generate(&ctx_b.env);
+        let bettor2_b = Address::generate(&ctx_b.env);
+        let bet1_b = ctx_b.client.place_bet(&bettor1_b, &BetSide::FighterA, &500);
+        ctx_b.client.place_bet(&bettor2_b, &BetSide::FighterA, &777);
+        ctx_b.client.place_bet(&Address::generate(&ctx_b.env), &BetSide::FighterB, &300);
+        set_time(&ctx_b.env, BETTING_ENDS_AT);
+        ctx_b.client.lock_market(&ctx_b.oracle);
+        set_time(&ctx_b.env, SCHEDULED_AT);
+        ctx_b.client.resolve_market(&ctx_b.oracle, &Outcome::FighterA);
+
+        let batch_total =
+            ctx_b.client.claim_winnings(&bettor1_b, &bet1_b) + ctx_b.client.claim_all(&bettor2_b);
+
+        assert_eq!(individual_total, batch_total);
+    }
+
+    // ─── C-176: claim order never changes payout amounts ──────────────────────
+
+    #[test]
+    fn test_payouts_are_identical_regardless_of_claim_order() {
+        fn build_claimed_payouts(order: [usize; 3]) -> std::vec::Vec<i128> {
+            let ctx = setup();
+            let bettors: std::vec::Vec<Address> = (0..3).map(|_| Address::generate(&ctx.env)).collect();
+            let stakes = [500_i128, 777_i128, 1_111_i128];
+            let bet_ids: std::vec::Vec<Bytes> = bettors
+                .iter()
+                .zip(stakes.iter())
+                .map(|(b, s)| ctx.client.place_bet(b, &BetSide::FighterA, s))
+                .collect();
+            ctx.client.place_bet(&Address::generate(&ctx.env), &BetSide::FighterB, &300);
+
+            set_time(&ctx.env, BETTING_ENDS_AT);
+            ctx.client.lock_market(&ctx.oracle);
+            set_time(&ctx.env, SCHEDULED_AT);
+            ctx.client.resolve_market(&ctx.oracle, &Outcome::FighterA);
+
+            let mut payouts = std::vec![0i128; 3];
+            for &i in order.iter() {
+                payouts[i] = ctx.client.claim_winnings(&bettors[i], &bet_ids[i]);
+            }
+            payouts
+        }
+
+        let forward = build_claimed_payouts([0, 1, 2]);
+        let reverse = build_claimed_payouts([2, 1, 0]);
+        let shuffled = build_claimed_payouts([1, 0, 2]);
+
+        assert_eq!(forward, reverse);
+        assert_eq!(forward, shuffled);
+    }
+
+    // ─── C-178: worked settlement reconciliation example ──────────────────────
+
+    /// Worked example tying together the real settlement formula used by
+    /// `claim_winnings` / `claim_all` (`shared::payout::settle`) with a
+    /// concrete market: a 2% protocol fee, three bettors on FighterA
+    /// (winning side) and one bettor on FighterB.
+    ///
+    /// Stakes: 500 + 777 + 1_111 = 2_388 on FighterA (winning_pool),
+    ///         300 on FighterB.
+    /// total_pool = 2_388 + 300 = 2_688.
+    /// fee = floor(2_688 * 200 / 10_000) = 53.
+    /// net_pool = 2_688 - 53 = 2_635.
+    /// payout(500)   = floor(500   * 2_635 / 2_388) = 551
+    /// payout(777)   = floor(777   * 2_635 / 2_388) = 857
+    /// payout(1_111) = floor(1_111 * 2_635 / 2_388) = 1_225
+    /// Sum of payouts (551 + 857 + 1_225 = 2_633) is <= net_pool; the 2
+    /// stroop difference is rounding dust recoverable via `sweep_dust`.
+    #[test]
+    fn test_settlement_reconciliation_example_matches_shared_payout_formula() {
+        let total_pool: i128 = 2_688;
+        let winning_pool: i128 = 2_388;
+        let fee_bp: u32 = 200;
+        let stakes = [500_i128, 777_i128, 1_111_i128];
+
+        let net = shared::payout::net_pool(total_pool, fee_bp);
+        assert_eq!(net, 2_635);
+
+        let payouts: std::vec::Vec<i128> = stakes
+            .iter()
+            .map(|&s| shared::payout::pro_rata_payout(s, net, winning_pool))
+            .collect();
+        assert_eq!(payouts, std::vec![551, 857, 1_225]);
+
+        let total_paid: i128 = payouts.iter().sum();
+        let dust = net - total_paid;
+        assert_eq!(dust, 2);
+        assert!(total_paid <= net, "settlement must never pay out more than net_pool");
     }
 }

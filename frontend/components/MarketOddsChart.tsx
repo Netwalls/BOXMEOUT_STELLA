@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
 import { OddsSnapshot } from "@/lib/api";
 import { useMarketOddsHistory } from "@/hooks/useMarketOddsHistory";
@@ -13,28 +13,51 @@ import {
 } from "@/lib/oddsRange";
 import type { OddsRange } from "@/lib/oddsRange";
 
+/** Rows shown before the visitor asks for more, so long histories stay readable. */
+const TABLE_PAGE_SIZE = 50;
+
 export interface MarketOddsChartProps {
   marketId: string;
   historicalOdds: OddsSnapshot[];
+  /** Range read from the URL on the server. Unsupported or missing values use the default. */
+  initialRange?: OddsRange;
 }
 
-function formatChange(delta: number): string {
-  const rounded = Math.round(delta * 10) / 10;
-  if (rounded === 0) return "unchanged";
-  return `${rounded > 0 ? "+" : ""}${rounded} points`;
+function describeSide(name: string, first: number, last: number): string {
+  // Equal first and last values are reported as unchanged, never as a movement.
+  if (first === last) return `${name} unchanged at ${last}%`;
+  const direction = last > first ? "rose" : "fell";
+  return `${name} ${direction} from ${first}% to ${last}%`;
 }
 
-export function MarketOddsChart({ marketId, historicalOdds }: MarketOddsChartProps): JSX.Element {
-  const [selectedRange, setSelectedRange] = useState<OddsRange>(DEFAULT_ODDS_RANGE);
+/**
+ * Plain-text summary of the plotted range for screen readers. Reports the first
+ * and last recorded values and the direction for each side. Zero or one sample
+ * never produces a change announcement.
+ */
+export function describeOddsRange(snapshots: OddsSnapshot[], rangeLabel: string): string {
+  const first = snapshots[0];
+  const last = snapshots[snapshots.length - 1];
+  const prefix = `Selected range: ${rangeLabel}.`;
+  if (!first || !last) return `${prefix} No odds samples.`;
+  if (snapshots.length === 1) {
+    return `${prefix} Only one sample: Fighter A ${last.oddsA}%, Fighter B ${last.oddsB}%. No change to report.`;
+  }
+  return (
+    `${prefix} ${snapshots.length} samples. ` +
+    `${describeSide("Fighter A", first.oddsA, last.oddsA)}. ` +
+    `${describeSide("Fighter B", first.oddsB, last.oddsB)}.`
+  );
+}
+
+export function MarketOddsChart({ marketId, historicalOdds, initialRange }: MarketOddsChartProps): JSX.Element {
+  const [selectedRange, setSelectedRange] = useState<OddsRange>(
+    initialRange && isOddsRange(initialRange) ? initialRange : DEFAULT_ODDS_RANGE
+  );
   const [showTable, setShowTable] = useState<boolean>(false);
+  const [tableLimit, setTableLimit] = useState<number>(TABLE_PAGE_SIZE);
   const tableId = useId();
   const groupName = useId();
-
-  // Read the range from the URL after mount so server and client markup match.
-  useEffect(() => {
-    const fromUrl = new URLSearchParams(window.location.search).get(ODDS_RANGE_PARAM);
-    if (isOddsRange(fromUrl)) setSelectedRange(fromUrl);
-  }, []);
 
   const availability = useMemo(
     () =>
@@ -123,6 +146,12 @@ export function MarketOddsChart({ marketId, historicalOdds }: MarketOddsChartPro
 
   const data = snapshots.map((s) => ({
     t: new Date(s.timestamp).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }),
+    full: new Date(s.timestamp).toLocaleString("en-GB", {
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    }),
     A: s.oddsA,
     B: s.oddsB,
   }));
@@ -130,20 +159,10 @@ export function MarketOddsChart({ marketId, historicalOdds }: MarketOddsChartPro
   // For a single data point render dots; for multiple render lines without dots
   const isSinglePoint = data.length === 1;
 
-  const open = historicalOdds[0];
-  const latest = historicalOdds[historicalOdds.length - 1];
-  // Unreachable once the empty check above has run; kept so the indexed reads are narrowed.
-  if (!open || !latest) {
-    return (
-      <div className="flex items-center justify-center h-48 bg-gray-800 rounded-xl text-gray-500 text-sm">
-        No odds data yet
-      </div>
-    );
-  }
-  const summary =
-    `${prefix}Current odds: Fighter A ${latest.oddsA}%, Fighter B ${latest.oddsB}%. ` +
-    `Change since ${sinceText}: Fighter A ${formatChange(latest.oddsA - open.oddsA)}, ` +
-    `Fighter B ${formatChange(latest.oddsB - open.oddsB)}.`;
+  // Summary and table both use the selected range, not the full history.
+  const summary = describeOddsRange(snapshots, ODDS_RANGE_LABELS[activeRange]);
+  const visibleRows = data.slice(0, tableLimit);
+  const remainingRows = data.length - visibleRows.length;
 
   return (
     <div className="w-full bg-gray-800 rounded-xl p-3">
@@ -189,31 +208,45 @@ export function MarketOddsChart({ marketId, historicalOdds }: MarketOddsChartPro
         {showTable ? "Hide data table" : "Show data table"}
       </button>
       {showTable && (
-        <table id={tableId} className="mt-2 w-full text-xs text-gray-300">
-          <caption className="sr-only">Odds history</caption>
-          <thead>
-            <tr>
-              <th scope="col" className="text-left">
-                Time
-              </th>
-              <th scope="col" className="text-right">
-                Fighter A
-              </th>
-              <th scope="col" className="text-right">
-                Fighter B
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.map((row, i) => (
-              <tr key={`${row.t}-${i}`}>
-                <td>{row.t}</td>
-                <td className="text-right">{row.A}%</td>
-                <td className="text-right">{row.B}%</td>
+        <div className="mt-2">
+          <table id={tableId} className="w-full text-xs text-gray-300">
+            <caption className="sr-only">Odds history, {ODDS_RANGE_LABELS[activeRange]}</caption>
+            <thead>
+              <tr>
+                <th scope="col" className="text-left">
+                  Time
+                </th>
+                <th scope="col" className="text-right">
+                  Fighter A
+                </th>
+                <th scope="col" className="text-right">
+                  Fighter B
+                </th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {visibleRows.map((row, i) => (
+                <tr key={`${row.full}-${i}`}>
+                  <td>{row.full}</td>
+                  <td className="text-right">{row.A}%</td>
+                  <td className="text-right">{row.B}%</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="mt-1 text-xs text-gray-400">
+            Showing {visibleRows.length} of {data.length} samples.
+          </p>
+          {remainingRows > 0 && (
+            <button
+              type="button"
+              className="mt-1 text-xs text-gray-300 underline"
+              onClick={() => setTableLimit((limit) => limit + TABLE_PAGE_SIZE)}
+            >
+              Show {Math.min(TABLE_PAGE_SIZE, remainingRows)} more rows
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

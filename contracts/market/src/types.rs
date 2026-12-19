@@ -36,6 +36,55 @@ pub enum SettledOutcome {
     NoContest,
 }
 
+/// Read-only reason explaining why a given bet is, or is not, refund-eligible (C-173).
+///
+/// Returned by `MarketContract::refund_eligibility` so clients can render the
+/// correct UI state without guessing from a plain boolean.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RefundEligibility {
+    /// No bet exists for the given `bet_id`.
+    NotFound,
+    /// Market is not `Cancelled` and the outcome is not `NoContest`, so
+    /// refunds are not applicable to this bet.
+    NotCancelled,
+    /// The bet has already been refunded (or claimed) via `claim_refund`.
+    AlreadyRefunded,
+    /// The bet is eligible and `claim_refund` can be called now.
+    Eligible,
+}
+
+/// Read-only explanation of why `claim_winnings` would currently fail or
+/// succeed, distinguishing "pending finalization" from other reasons (C-172).
+///
+/// This is additive: it does not change the behaviour of any existing claim
+/// method, it only exposes a typed view of the current claim phase.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClaimPhase {
+    /// Market has not been resolved yet (status is not `Resolved`).
+    AwaitingResolution,
+    /// Market is resolved but still inside the dispute window, or a dispute
+    /// is currently raised. `deadline` (if set) is the dispute window end
+    /// timestamp after which claims become available (absent further dispute).
+    PendingFinalization,
+    /// Claims are available now: the bettor can call `claim_winnings` /
+    /// `claim_all` (subject to the usual winner/already-claimed checks).
+    Available,
+}
+
+/// Additive view returned by `MarketContract::claim_phase` (C-172).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimPhaseInfo {
+    /// The earliest currently applicable claim phase.
+    pub phase: ClaimPhase,
+    /// Known deadline (unix seconds) after which `phase` is expected to
+    /// advance, if one is currently known. `None` when no deadline applies
+    /// (e.g. market not yet resolved, or an active dispute with no fixed end).
+    pub deadline: Option<u64>,
+}
+
 impl SettledOutcome {
     /// Returns the resolved outcome. Panics if the market has not been resolved,
     /// so callers that need a winner must run after resolution.

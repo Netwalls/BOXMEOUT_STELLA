@@ -198,3 +198,51 @@ export async function getLeaderboardHandler(req: Request, res: Response): Promis
     res.status(500).json({ error: "Internal server error" });
   }
 }
+
+// ─── Own-wallet leaderboard rank (F-197) ──────────────────────────────────────
+
+const leaderboardRankQuerySchema = z.object({
+  period: leaderboardWindowSchema.default("all"),
+});
+
+/**
+ * GET /api/leaderboard/rank/:address?period=7d|30d|all
+ * Returns the wallet's position among all qualifying bettors for the period.
+ * `entry` is null when the wallet is unranked (no claimed bets, or fewer than
+ * the minimum). Bigints are sent as decimal strings. Per-wallet, so not cacheable.
+ */
+export async function getLeaderboardRankHandler(req: Request, res: Response): Promise<void> {
+  const addressParsed = stellarAddressSchema.safeParse(req.params.address);
+  const queryParsed = leaderboardRankQuerySchema.safeParse(req.query);
+  if (!addressParsed.success || !queryParsed.success) {
+    fail(res, 400, "VALIDATION_ERROR", "Invalid address or period");
+    return;
+  }
+
+  try {
+    const result = await betService.getLeaderboardRank(addressParsed.data, queryParsed.data.period);
+    const entry = result.entry;
+    res.setHeader("Cache-Control", "private, no-store");
+    ok(res, {
+      period: result.period,
+      minBets: result.minBets,
+      rankedBettors: result.rankedBettors,
+      entry: entry
+        ? {
+            rank: entry.rank,
+            bettor: entry.bettor,
+            realisedProfit: entry.realisedProfit.toString(),
+            totalStaked: entry.totalStaked.toString(),
+            totalPayout: entry.totalPayout.toString(),
+            settledBets: entry.settledBets,
+            wonBets: entry.wonBets,
+            winRate: entry.winRate,
+            roi: entry.roi,
+          }
+        : null,
+    });
+  } catch (err) {
+    logger.error({ err }, "getLeaderboardRankHandler failed");
+    fail(res, 500, "INTERNAL_ERROR", "Internal server error");
+  }
+}

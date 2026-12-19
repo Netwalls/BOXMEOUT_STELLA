@@ -5,8 +5,7 @@ import * as marketService from "./market.service";
 import * as betService from "./bet.service";
 import * as notificationService from "./notification.service";
 import { markBetClaimed } from "./bet.service";
-import { publishMarketEvent } from "../events/marketEvents";
-import { db } from "../db";
+import { publishMarketEvent, type MarketEventType } from "../events/marketEvents";
 import {
   indexerLedgerLag,
   indexerLastLedger,
@@ -149,7 +148,7 @@ const MARKET_MUTATING_EVENTS = new Set<string>([
  */
 async function invalidateMarketCacheForEvent(
   canonicalType: string,
-  marketId: string | undefined,
+  marketId: string | undefined
 ): Promise<void> {
   if (!MARKET_MUTATING_EVENTS.has(canonicalType)) return;
   try {
@@ -170,6 +169,17 @@ function extractMarketId(body: Record<string, unknown>): string | undefined {
   const candidate = body.marketId ?? body.market_id ?? body.id;
   return typeof candidate === "string" ? candidate : undefined;
 }
+
+/**
+ * B-166: Maps an indexed contract event onto the realtime bus event type that
+ * live market streams forward. Events not listed here are not streamed.
+ */
+const REALTIME_EVENT_TYPES: Record<string, MarketEventType> = {
+  BetPlaced: "pool_updated",
+  MarketLocked: "status_changed",
+  MarketResolved: "status_changed",
+  MarketCancelled: "status_changed",
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -597,6 +607,17 @@ async function handleEvent(event: SorobanEvent, tx: PrismaClient): Promise<void>
     case "MarketCancelled":
     case "MarketLocked":
       await marketService.handleMarketStatusChange(canonicalType, event.body, tx);
+      if (canonicalType === "MarketResolved") {
+        // B-204 (#1757): settlement end-to-end correlation. The same txHash
+        // was logged with stage "chain_confirmed" by the oracle submission
+        // worker (resolution.service.ts), so joining on txHash links
+        // submission -> chain confirmation -> this indexing step. No
+        // provider credentials are logged here.
+        logger.info(
+          { txHash: event.txHash, marketId: extractMarketId(event.body), stage: "indexed" },
+          "settlement operation indexed"
+        );
+      }
       break;
     case "WinningsClaimed":
       await markBetClaimed(event.body, tx);
@@ -631,5 +652,10 @@ async function handleEvent(event: SorobanEvent, tx: PrismaClient): Promise<void>
     }
   }
 
-  publishMarketEvent(canonicalType, event.body);
+  // Notify live market streams of the indexed update (B-166).
+  const realtimeType = REALTIME_EVENT_TYPES[canonicalType];
+  const streamMarketId = extractMarketId(event.body);
+  if (realtimeType && streamMarketId) {
+    publishMarketEvent(streamMarketId, realtimeType, { ...event.body, ledger: event.ledger });
+  }
 }

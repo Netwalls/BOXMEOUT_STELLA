@@ -36,11 +36,42 @@ function CheckRow({ name, check }: { name: string; check: DependencyCheck }) {
   );
 }
 
+/** A check succeeded when the API answered and returned a readiness report. */
+function isSuccessfulCheck(snapshot: StatusSnapshot): boolean {
+  return snapshot.apiReachable && snapshot.readiness !== null;
+}
+
+function formatCheckedAt(date: Date): string {
+  return date.toLocaleString(undefined, {
+    dateStyle: "medium",
+    timeStyle: "medium",
+  });
+}
+
+function CheckTime({ date }: { date: Date }) {
+  return <time dateTime={date.toISOString()}>{formatCheckedAt(date)}</time>;
+}
+
 export default function StatusPage() {
   const [snapshot, setSnapshot] = useState<StatusSnapshot | null>(null);
+  // The most recent check that returned a full readiness report, kept so its
+  // results can still be shown (marked stale) when a later refresh fails.
+  const [lastSuccess, setLastSuccess] = useState<{ snapshot: StatusSnapshot; checkedAt: Date } | null>(null);
+  const [lastAttemptAt, setLastAttemptAt] = useState<Date | null>(null);
+  const [isChecking, setIsChecking] = useState(false);
 
   const refresh = useCallback(() => {
-    probeStatus().then(setSnapshot);
+    setIsChecking(true);
+    probeStatus()
+      .then((next) => {
+        const checkedAt = new Date();
+        setSnapshot(next);
+        setLastAttemptAt(checkedAt);
+        if (isSuccessfulCheck(next)) {
+          setLastSuccess({ snapshot: next, checkedAt });
+        }
+      })
+      .finally(() => setIsChecking(false));
   }, []);
 
   useEffect(() => {
@@ -51,7 +82,11 @@ export default function StatusPage() {
 
   const state = deriveOverallState(snapshot);
   const { label, Icon, className } = STATE_COPY[state];
-  const checks = snapshot?.readiness?.checks ?? {};
+  const latestFailed = snapshot !== null && !isSuccessfulCheck(snapshot);
+  // When the latest refresh failed, fall back to the last successful results and flag them as stale.
+  const isStale = latestFailed && lastSuccess !== null;
+  const displayed = isStale && lastSuccess ? lastSuccess.snapshot : snapshot;
+  const checks = displayed?.readiness?.checks ?? {};
   const checkNames = Object.keys(checks);
 
   return (
@@ -65,10 +100,48 @@ export default function StatusPage() {
           <Icon aria-hidden="true" className={`h-5 w-5 ${state === "loading" ? "animate-spin" : ""}`} />
           <span>{label}</span>
         </p>
+        <div className="mt-2 space-y-1 text-sm text-gray-400" data-testid="status-timestamps">
+          {snapshot === null ? (
+            <p>{isChecking ? "Running the first check…" : "No check has completed yet."}</p>
+          ) : (
+            <>
+              <p>
+                Last successful check:{" "}
+                {lastSuccess ? (
+                  <CheckTime date={lastSuccess.checkedAt} />
+                ) : (
+                  <span>none yet</span>
+                )}
+              </p>
+              {latestFailed && lastAttemptAt && (
+                <p className="text-yellow-400">
+                  Latest refresh failed at <CheckTime date={lastAttemptAt} />.
+                </p>
+              )}
+            </>
+          )}
+          {snapshot !== null && isChecking && <p aria-live="polite">Refreshing…</p>}
+        </div>
       </section>
 
       <section aria-labelledby="api-heading" className="bg-gray-800 rounded-xl p-4">
-        <h2 id="api-heading" className="text-base font-semibold text-white mb-2">API and dependencies</h2>
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <h2 id="api-heading" className="text-base font-semibold text-white">API and dependencies</h2>
+          {isStale && (
+            <span
+              role="note"
+              className="rounded-full bg-yellow-500/20 px-2 py-0.5 text-xs font-medium text-yellow-300"
+            >
+              Stale
+            </span>
+          )}
+        </div>
+        {isStale && lastSuccess && (
+          <p className="mb-2 text-sm text-yellow-400">
+            Showing cached results from the last successful check at{" "}
+            <CheckTime date={lastSuccess.checkedAt} />. They may be out of date.
+          </p>
+        )}
         {snapshot === null && <p className="text-sm text-gray-400">Waiting for the first check…</p>}
         {snapshot !== null && !snapshot.apiReachable && (
           <p className="text-sm text-red-400">The API health endpoint did not respond.</p>
