@@ -12,6 +12,7 @@ import { useToast } from "@/components/ToastProvider";
 import { ActivityFeed } from "@/components/ActivityFeed";
 import { useUserBets } from "@/hooks/useUserBets";
 import type { Bet, Market } from "@/lib/api";
+import { getPositionResult, type PortfolioFilter } from "@/lib/portfolioPositions";
 
 /** Returns every bet that can currently be claimed (winner or refundable, not yet claimed). */
 function getClaimableBets(bets: Bet[], markets: Record<string, Market>): Bet[] {
@@ -19,9 +20,8 @@ function getClaimableBets(bets: Bet[], markets: Record<string, Market>): Bet[] {
     if (bet.claimed) return false;
     const market = markets[bet.marketId];
     if (!market) return false;
-    const isWinner = market.status === "Resolved" && market.outcome === bet.side;
-    const isRefundable = market.status === "Cancelled" || market.outcome === "NoContest";
-    return isWinner || isRefundable;
+    const result = getPositionResult(bet, market);
+    return result === "won" || result === "refund";
   });
 }
 
@@ -45,41 +45,6 @@ function winRate(bets: Bet[]): number {
   if (completed.length === 0) return 0;
   const won = completed.filter((b) => BigInt(b.payout!) > BigInt(0));
   return won.length / completed.length;
-}
-
-// ─── CSV export ──────────────────────────────────────────────────────────────
-
-function exportCSV(bets: Bet[]): void {
-  const header = [
-    "Bet ID",
-    "Market ID",
-    "Side",
-    "Amount (XLM)",
-    "Status",
-    "Payout (XLM)",
-    "Placed At",
-  ];
-  const rows = bets.map((b) => [
-    b.id,
-    b.marketId,
-    b.side,
-    (Number(BigInt(b.amount)) / 1e7).toFixed(7),
-    b.claimed ? "Claimed" : "Pending",
-    b.payout ? (Number(BigInt(b.payout)) / 1e7).toFixed(7) : "",
-    new Date(b.placedAt).toISOString(),
-  ]);
-
-  const csv = [header, ...rows]
-    .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(","))
-    .join("\n");
-
-  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "boxmeout-positions.csv";
-  a.click();
-  URL.revokeObjectURL(url);
 }
 
 // ─── Stat tile ────────────────────────────────────────────────────────────────
@@ -153,6 +118,8 @@ export default function PortfolioPage() {
   const { claim } = useClaimWinnings();
   const { claimRefund } = useClaimRefund();
   const { addToast: showToast } = useToast();
+  // Lifted so the active tab survives refetches; the table exports exactly these rows.
+  const [portfolioFilter, setPortfolioFilter] = useState<PortfolioFilter>("All");
 
   // Claim-all progress state
   const [claimAllProgress, setClaimAllProgress] = useState<{
@@ -194,7 +161,7 @@ export default function PortfolioPage() {
       }
 
       try {
-        const isRefundable = market.status === "Cancelled" || market.outcome === "NoContest";
+        const isRefundable = getPositionResult(bet, market) === "refund";
         if (isRefundable) {
           await claimRefund(bet.id, market.id);
         } else {
@@ -217,8 +184,6 @@ export default function PortfolioPage() {
       showToast("All claims failed. Please try again.", "error");
     }
   }
-
-  const handleExport = () => exportCSV(bets);
 
   if (!address) {
     return (
@@ -244,31 +209,6 @@ export default function PortfolioPage() {
         <h1 className="text-2xl font-bold text-white">My Portfolio</h1>
 
         <div className="flex items-center gap-3 flex-wrap">
-          {!isLoading && bets.length > 0 && (
-            <button
-              onClick={handleExport}
-              className="flex items-center gap-2 rounded-lg border border-gray-600 bg-gray-800 px-3 py-2 text-xs font-medium text-gray-300 hover:border-gray-400 hover:text-white transition-colors"
-              aria-label="Export positions as CSV"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                className="h-3.5 w-3.5"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                strokeWidth={2}
-                aria-hidden="true"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
-                />
-              </svg>
-              Export CSV
-            </button>
-          )}
-
           {!isLoading && claimableBets.length > 0 && (
             <button
               onClick={handleClaimAll}
