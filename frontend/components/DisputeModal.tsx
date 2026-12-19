@@ -7,12 +7,11 @@ import { buildSorobanInvocation, submitTransaction, str } from "@/lib/stellar";
 import { useWallet } from "@/hooks/useWallet";
 import { useToast } from "@/components/ToastProvider";
 import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
+import { getDisputeEligibility } from "@/lib/resolution";
 
 /** Soroban contract maximum for the dispute reason string. */
 const MAX_REASON_CHARS = 256;
 const MIN_REASON_CHARS = 20;
-/** 24-hour dispute window in seconds. */
-const DISPUTE_WINDOW_SEC = 86400;
 
 export interface DisputeModalProps {
   market: Market;
@@ -23,6 +22,36 @@ export interface DisputeModalProps {
   onClose: () => void;
 }
 
+/** Session storage prefix for unsent dispute explanations. */
+const DRAFT_KEY_PREFIX = "boxmeout_dispute_draft:";
+
+/**
+ * Drafts are scoped to one market and one wallet, so an explanation written for
+ * one bout is never shown for another, or for a different account.
+ */
+export function disputeDraftKey(marketId: string, address: string | null | undefined): string {
+  return `${DRAFT_KEY_PREFIX}${marketId}:${address ?? "no-wallet"}`;
+}
+
+function readDraft(key: string): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.sessionStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeDraft(key: string, text: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (text) window.sessionStorage.setItem(key, text);
+    else window.sessionStorage.removeItem(key);
+  } catch {
+    // Storage can be full or disabled; the draft then lives only in component state
+  }
+}
+
 export function DisputeModal({
   market,
   userBets = [],
@@ -30,7 +59,6 @@ export function DisputeModal({
   onDisputed,
   onClose,
 }: DisputeModalProps): JSX.Element | null {
-  const [reason, setReason] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [announcement, setAnnouncement] = useState("");
@@ -38,19 +66,41 @@ export function DisputeModal({
   const { addToast: showToast } = useToast();
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  // Compute dispute window end timestamp (seconds since epoch)
-  // Uses scheduledAt as proxy for resolvedAt since Market type has no resolvedAt field.
-  const resolvedAtSec = Math.floor(new Date(market.scheduledAt).getTime() / 1000);
-  const windowEndSec = resolvedAtSec + DISPUTE_WINDOW_SEC;
+  const draftKey = disputeDraftKey(market.id, address);
+  // The active editor holds the text together with the key it belongs to
+  const [editor, setEditor] = useState(() => ({ key: draftKey, text: readDraft(draftKey) }));
+  if (editor.key !== draftKey) {
+    // Market or wallet changed: switch the editor to that pair's draft
+    setEditor({ key: draftKey, text: readDraft(draftKey) });
+    setValidationError(null);
+  }
+  const reason = editor.key === draftKey ? editor.text : readDraft(draftKey);
 
+  const updateReason = useCallback(
+    (text: string) => {
+      setEditor({ key: draftKey, text });
+      writeDraft(draftKey, text);
+    },
+    [draftKey]
+  );
+
+  // Track the active key so late results from a previous market are not shown here
+  const activeKeyRef = useRef(draftKey);
+  activeKeyRef.current = draftKey;
+
+  const eligibility = getDisputeEligibility(market, {
+    hasWallet: Boolean(address),
+    userBetCount: userBets.length,
+  });
+  const windowEndSec = Math.floor(eligibility.windowEndsAtMs / 1000);
   const withinWindow =
-    market.status === "Resolved" && Date.now() < windowEndSec * 1000;
+    eligibility.reason !== "not-resolved" && eligibility.reason !== "window-closed";
 
   const hasUserBets = userBets.length > 0;
-  const canSubmit = withinWindow && hasUserBets && !isSubmitting;
+  const canSubmit = eligibility.eligible && !isSubmitting;
 
+  // Closing keeps the draft so the explanation is still there when the dialog reopens
   const handleClose = useCallback(() => {
-    setReason("");
     setValidationError(null);
     setAnnouncement("");
     onClose();
@@ -96,6 +146,7 @@ export function DisputeModal({
       return;
     }
 
+    const submittedKey = draftKey;
     setValidationError(null);
     setIsSubmitting(true);
 
@@ -111,12 +162,20 @@ export function DisputeModal({
       const signedXdr = await signTransaction(xdr);
       await submitTransaction(signedXdr);
 
+      // Only a confirmed submission clears the draft
+      writeDraft(submittedKey, "");
+      setEditor((prev) => (prev.key === submittedKey ? { key: submittedKey, text: "" } : prev));
       showToast("Dispute submitted successfully.", "success");
       onDisputed();
       handleClose();
     } catch (err) {
+      // Recoverable failure (rejected signature, dropped connection): keep the explanation
+      // so the user can edit and resubmit it
+      if (activeKeyRef.current !== submittedKey) return;
       const msg = err instanceof Error ? err.message : "Unknown error";
-      setValidationError(`Submission failed: ${msg}`);
+      setValidationError(
+        `Submission failed: ${msg}. Your explanation has been kept; you can try again.`
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -158,13 +217,13 @@ export function DisputeModal({
         </div>
 
         <p id="dispute-modal-desc" className="text-sm text-gray-400">
-          If you believe the reported outcome is incorrect, submit a dispute with a detailed
-          reason. Disputes must be raised within 24 hours of resolution.
+          If you believe the reported outcome is incorrect, submit a dispute with a detailed reason.
+          Disputes must be raised within 24 hours of resolution.
         </p>
 
-        {!hasUserBets && (
+        {!eligibility.eligible && eligibility.message && (
           <p className="text-sm text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-md px-3 py-2">
-            You must have placed a bet in this market to file a dispute.
+            {eligibility.message}
           </p>
         )}
 
@@ -181,7 +240,7 @@ export function DisputeModal({
               value={reason}
               onChange={(e) => {
                 // Allow typing but flag over-limit in real time
-                setReason(e.target.value);
+                updateReason(e.target.value);
                 if (validationError) setValidationError(null);
               }}
               placeholder={`Describe why this result is incorrect (${MIN_REASON_CHARS}–${MAX_REASON_CHARS} characters)…`}
@@ -190,7 +249,7 @@ export function DisputeModal({
               className={`w-full rounded-md border bg-gray-800 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-amber-500 ${
                 isOverLimit ? "border-red-500" : "border-gray-700"
               }`}
-              disabled={isSubmitting || !hasUserBets}
+              disabled={isSubmitting || !eligibility.eligible}
               aria-describedby="reason-counter"
             />
 
@@ -198,11 +257,7 @@ export function DisputeModal({
             <p
               id="reason-counter"
               className={`mt-1 text-xs text-right ${
-                isOverLimit
-                  ? "text-red-400"
-                  : charsLeft < 30
-                  ? "text-amber-400"
-                  : "text-gray-500"
+                isOverLimit ? "text-red-400" : charsLeft < 30 ? "text-amber-400" : "text-gray-500"
               }`}
             >
               {isOverLimit ? `${Math.abs(charsLeft)} over limit` : `${charsLeft} remaining`}
