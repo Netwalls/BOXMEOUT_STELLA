@@ -4,23 +4,52 @@ import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "rea
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useMarkets } from "@/hooks/useMarkets";
-import { MarketFilterBar, STATUS_TABS, StatusTab, SortOption } from "@/components/MarketFilterBar";
+import {
+  DEFAULT_MARKET_FILTERS,
+  MarketFilterBar,
+  MarketFilters,
+  SortOption,
+  StatusTab,
+  parseMarketFilters,
+  serializeMarketFilters,
+} from "@/components/MarketFilterBar";
 import { MarketList } from "@/components/MarketList";
 import { MarketStatus } from "@/lib/api";
 import { useWatchlist } from "@/hooks/useWatchlist";
 import { STELLAR_NETWORK } from "@/lib/config";
 
-function parseStatusTab(value: string | null): StatusTab {
-  if (STATUS_TABS.includes(value as StatusTab)) return value as StatusTab;
-  return "All";
+/** Client-side ordering for the selected sort option. Never mutates `markets`. */
+export function sortMarkets(markets: Market[], sort: SortOption): Market[] {
+  if (sort === "newest") return markets; // API order
+  const copy = [...markets];
+  if (sort === "fight_date") {
+    copy.sort((a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime());
+  } else {
+    const pool = (m: Market) => {
+      try {
+        return BigInt(m.totalPool);
+      } catch {
+        return BigInt(0);
+      }
+    };
+    copy.sort((a, b) => {
+      const diff = pool(b) - pool(a);
+      return diff > BigInt(0) ? 1 : diff < BigInt(0) ? -1 : 0;
+    });
+  }
+  return copy;
 }
 
 /**
  * Inner component that reads searchParams — must be wrapped in Suspense
  * because useSearchParams() needs it in Next.js App Router.
+ *
+ * #1678 — the URL is the single source of truth for filters and sort, so
+ * direct links, reloads and Back/Forward all restore the same view.
  */
 function HomeInner(): JSX.Element {
   const router = useRouter();
+  const pathname = usePathname() ?? "/";
   const searchParams = useSearchParams();
 
   const statusTab = parseStatusTab(searchParams.get("status"));
@@ -58,7 +87,17 @@ function HomeInner(): JSX.Element {
     return Array.from(seen).sort();
   }, [markets]);
 
-  // Update URL params without full page reload
+  const sortedMarkets = useMemo(() => sortMarkets(markets, sort), [markets, sort]);
+
+  const hrefFor = useCallback(
+    (next: MarketFilters) => {
+      const qs = serializeMarketFilters(next, searchParams);
+      return qs ? `${pathname}?${qs}` : pathname;
+    },
+    [pathname, searchParams]
+  );
+
+  // Each change pushes a history entry so Back/Forward step through filters.
   const updateURL = useCallback(
     (nextStatus: StatusTab, nextWeightClass: string, nextWatchlistOnly: boolean = watchlistOnly) => {
       const params = new URLSearchParams();
@@ -120,9 +159,10 @@ function HomeInner(): JSX.Element {
         weightClass={weightClass}
         weightClasses={weightClasses}
         sort={sort}
-        onSortChange={setSort}
-        onStatusChange={(s) => updateURL(s, weightClass)}
-        onWeightClassChange={(wc) => updateURL(statusTab, wc)}
+        onSortChange={(s: SortOption) => updateURL({ sort: s })}
+        onStatusChange={(s: StatusTab) => updateURL({ status: s })}
+        onWeightClassChange={(wc: string) => updateURL({ weightClass: wc })}
+        onClearAll={() => updateURL(DEFAULT_MARKET_FILTERS)}
       />
 
       {/* Watchlist toggle */}
