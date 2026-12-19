@@ -6,6 +6,9 @@
  * repeatable job and deletes expired rows in batches:
  *   - AuditLog rows older than AUDIT_LOG_RETENTION_DAYS
  *   - processed EventLog rows older than EVENT_LOG_RETENTION_DAYS
+ *   - B-190 (#1743): notifications read more than READ_NOTIFICATION_RETENTION_DAYS
+ *     ago, at most NOTIFICATION_PRUNE_BATCH_SIZE * NOTIFICATION_PRUNE_MAX_BATCHES
+ *     rows per run. Unread notifications are kept.
  *
  * Only one process runs the job per schedule, because BullMQ dedupes repeatable
  * jobs by their repeat key, so several API replicas can call start safely.
@@ -47,15 +50,20 @@ function redisConnection(): ConnectionOptions {
 export interface RetentionResult {
   auditLogs: number;
   eventLogs: number;
+  readNotifications: number;
 }
 
 /**
- * Deletes every expired AuditLog and EventLog row relative to `now`, and
+ * Deletes every expired AuditLog and EventLog row, and a bounded number of
+ * expired read notifications, relative to `now`, and
  * records the number of rows removed per table in `retention_rows_pruned_total`.
  */
 export async function runRetention(now: Date = new Date()): Promise<RetentionResult> {
   const auditCutoff = new Date(now.getTime() - config.AUDIT_LOG_RETENTION_DAYS * DAY_MS);
   const eventCutoff = new Date(now.getTime() - config.EVENT_LOG_RETENTION_DAYS * DAY_MS);
+  const readNotificationCutoff = new Date(
+    now.getTime() - config.READ_NOTIFICATION_RETENTION_DAYS * DAY_MS
+  );
 
   const auditLogs = await pruneAuditLogs(auditCutoff);
   retentionRowsPruned.inc({ table: "AuditLog" }, auditLogs);
@@ -63,12 +71,25 @@ export async function runRetention(now: Date = new Date()): Promise<RetentionRes
   const eventLogs = await pruneEventLogs(eventCutoff);
   retentionRowsPruned.inc({ table: "EventLog" }, eventLogs);
 
+  const readNotifications = await pruneReadNotifications(readNotificationCutoff, {
+    batchSize: config.NOTIFICATION_PRUNE_BATCH_SIZE,
+    maxBatches: config.NOTIFICATION_PRUNE_MAX_BATCHES,
+  });
+  retentionRowsPruned.inc({ table: "Notification" }, readNotifications);
+
   logger.info(
-    { auditLogs, eventLogs, auditCutoff, eventCutoff },
-    "retention: pruned expired rows",
+    {
+      auditLogs,
+      eventLogs,
+      readNotifications,
+      auditCutoff,
+      eventCutoff,
+      readNotificationCutoff,
+    },
+    "retention: pruned expired rows"
   );
 
-  return { auditLogs, eventLogs };
+  return { auditLogs, eventLogs, readNotifications };
 }
 
 /**
@@ -82,7 +103,7 @@ export async function startRetentionService(): Promise<void> {
     async () => {
       await runRetention();
     },
-    { connection: redisConnection() },
+    { connection: redisConnection() }
   );
 
   worker.on("failed", (job, err) => {
@@ -101,7 +122,7 @@ export async function startRetentionService(): Promise<void> {
       backoff: { type: "exponential", delay: 60_000 },
       removeOnComplete: 30,
       removeOnFail: 30,
-    },
+    }
   );
 
   logger.info({ cron: RETENTION_CRON }, "retention service started");

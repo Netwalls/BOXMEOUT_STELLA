@@ -83,6 +83,8 @@ model Market {
   totalPool       BigInt       @default(0)
   oracleAddress   String
   txHash          String?
+  /// B-191 (#1744): last write to this projection row (pools, status, outcome, ...).
+  updatedAt       DateTime     @default(now()) @updatedAt
   categoryId      String?
   category        Category?    @relation(fields: [categoryId], references: [id])
   fighterAId      String?
@@ -243,6 +245,8 @@ model Notification {
   createdAt DateTime         @default(now())
 
   @@index([address, createdAt])
+  @@index([address, readAt])
+  @@index([readAt])
 }
 
 /// B-134 (#1570): a wallet's watchlist. Deleting a market removes its watch rows.
