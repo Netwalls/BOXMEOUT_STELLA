@@ -127,7 +127,13 @@ export function MarketList({
     <div>
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {filtered.map((m) => (
-          <MarketCard key={m.id} market={m} showOdds={m.status === "Open"} />
+          <MarketCard
+            key={m.id}
+            market={m}
+            showOdds={m.status === "Open"}
+            isWatched={watchlist?.includes(m.id)}
+            onToggleWatch={onToggleWatch}
+          />
         ))}
       </div>
 

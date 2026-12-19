@@ -13,6 +13,7 @@ import { MarketStatusBadge } from "@/components/MarketStatusBadge";
 import { CountdownTimer } from "@/components/CountdownTimer";
 import { DisputeModal } from "@/components/DisputeModal";
 import { LoadingSkeleton } from "@/components/LoadingSkeleton";
+import { LiveConnectionNotice } from "@/components/ActivityFeed";
 import { ResolutionTimeline } from "@/components/ResolutionTimeline";
 import { CopyButton } from "@/components/CopyButton";
 import { copyToClipboard } from "@/lib/clipboard";
@@ -91,7 +92,13 @@ export function MarketDetailClient({
   const hasPosition = Boolean(address && bets.some((b) => b.bettor === address));
   const userBetCount = address ? bets.filter((b) => b.bettor === address).length : 0;
 
-  const { poolA: livePoolA, poolB: livePoolB } = useMarketEvents(marketId, {
+  const {
+    poolA: livePoolA,
+    poolB: livePoolB,
+    connectionStatus,
+    reconnectAttempts,
+    retry: retryLiveConnection,
+  } = useMarketEvents(marketId, {
     hasPosition,
     initialStatus: m.status,
     marketTitle: `${m.fighterA.name} vs ${m.fighterB.name}`,

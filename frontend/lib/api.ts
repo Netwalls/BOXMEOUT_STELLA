@@ -604,7 +604,7 @@ export async function updateOracle(
 
 // ─── SYSTEM STATUS (F-155) ───────────────────────────────────────────────────
 
-export type DependencyState = "ok" | "error";
+export type DependencyState = "ok" | "degraded" | "starting" | "error";
 
 export interface DependencyCheck {
   status: DependencyState;
@@ -614,18 +614,18 @@ export interface DependencyCheck {
 
 /** Body returned by GET /ready. Present on both 200 and 503 responses. */
 export interface ReadinessReport {
-  status: "ok" | "not_ready";
+  status: "ok" | "degraded" | "starting" | "not_ready";
   checks: Record<string, DependencyCheck>;
 }
 
 const dependencyCheckSchema = z.object({
-  status: z.enum(["ok", "error"]),
+  status: z.enum(["ok", "degraded", "starting", "error"]),
   error: z.string().optional(),
   lagLedgers: z.number().optional(),
 });
 
 const readinessReportSchema = z.object({
-  status: z.enum(["ok", "not_ready"]),
+  status: z.enum(["ok", "degraded", "starting", "not_ready"]),
   checks: z.record(dependencyCheckSchema),
 }) satisfies z.ZodType<ReadinessReport>;
 
