@@ -3,7 +3,14 @@
 import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Trophy } from "lucide-react";
-import { fetchLeaderboard, LeaderboardEntry, LeaderboardPeriod } from "@/lib/api";
+import {
+  fetchLeaderboard,
+  fetchLeaderboardRank,
+  LeaderboardEntry,
+  LeaderboardPeriod,
+  LeaderboardRank,
+} from "@/lib/api";
+import { useWallet } from "@/hooks/useWallet";
 import { truncateAddress } from "@/lib/stellar";
 import { LoadingSkeleton } from "@/components/LoadingSkeleton";
 import { CopyButton } from "@/components/CopyButton";
@@ -57,25 +64,68 @@ function RankBadge({ rank }: { rank: number }) {
   );
 }
 
-// ─── Rank cell with tie marker (F-198) ────────────────────────────────────────
+// ─── Own-wallet rank panel (F-197) ────────────────────────────────────────────
 
-function RankCell({ row }: { row: RankedRow }) {
-  return (
-    <span className="inline-flex items-center gap-1.5" title={describeStanding(row)}>
-      <span aria-hidden="true">
-        <RankBadge rank={row.rank} />
-      </span>
-      <span className="sr-only">{describeStanding(row)}</span>
-      {row.tied && (
-        <span
-          aria-hidden="true"
-          data-testid="tie-marker"
-          className="rounded bg-gray-700 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-gray-300"
-        >
-          T-{ordinal(row.sharedRank)}
+type OwnRankStatus = "disconnected" | "loading" | "error" | "ready";
+
+function formatXlm(stroops: string): string {
+  const value = Number(BigInt(stroops)) / 1e7;
+  return `${value >= 0 ? "+" : ""}${value.toFixed(2)} XLM`;
+}
+
+function OwnRankPanel({
+  status,
+  rank,
+  period,
+}: {
+  status: OwnRankStatus;
+  rank: LeaderboardRank | null;
+  period: LeaderboardPeriod;
+}): JSX.Element {
+  const scope = period === "all" ? "all time" : `the last ${period}`;
+  let body: JSX.Element;
+
+  if (status === "disconnected") {
+    body = <p className="text-gray-400">Connect your wallet to see your rank for {scope}.</p>;
+  } else if (status === "loading") {
+    body = <p className="text-gray-400" role="status">Loading your rank…</p>;
+  } else if (status === "error") {
+    body = <p className="text-red-400" role="alert">Could not load your rank. Try again later.</p>;
+  } else if (!rank || !rank.entry) {
+    // Unranked: no claimed bets in the period, or fewer than the minimum.
+    body = (
+      <p className="text-gray-400">
+        You are not ranked for {scope} yet. Ranking needs at least {rank?.minBets ?? 3} claimed bets in this period.
+      </p>
+    );
+  } else {
+    const { entry } = rank;
+    const winRate = entry.settledBets > 0 ? ((entry.wonBets / entry.settledBets) * 100).toFixed(0) : "—";
+    body = (
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-gray-200">
+        <p className="text-lg font-bold text-white">
+          Your rank: #{entry.rank}
+          <span className="text-sm font-normal text-gray-400"> of {rank.rankedBettors} ranked bettors</span>
+        </p>
+        <span className="text-amber-400 font-semibold">{formatXlm(entry.realisedProfit)}</span>
+        <span>Win rate: {winRate}{entry.settledBets > 0 ? "%" : ""}</span>
+        <span className={entry.roi >= 0 ? "text-green-400" : "text-red-400"}>
+          ROI: {entry.roi >= 0 ? "+" : ""}{entry.roi.toFixed(1)}%
         </span>
-      )}
-    </span>
+      </div>
+    );
+  }
+
+  return (
+    <section
+      aria-labelledby="own-rank-heading"
+      className="rounded-xl bg-gray-800 border border-gray-700 p-4 text-sm"
+    >
+      <h2 id="own-rank-heading" className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2">
+        Your rank
+      </h2>
+      {body}
+    </section>
   );
 }
 
@@ -86,7 +136,31 @@ export default function LeaderboardPage(): JSX.Element {
   const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [generatedAt, setGeneratedAt] = useState<Date>(() => new Date());
+  const { address, isConnected } = useWallet();
+  const [ownRank, setOwnRank] = useState<LeaderboardRank | null>(null);
+  const [ownRankStatus, setOwnRankStatus] = useState<OwnRankStatus>("disconnected");
+
+  // The connected wallet's rank is fetched separately, so it works beyond the displayed page.
+  useEffect(() => {
+    if (!isConnected || !address) {
+      setOwnRank(null);
+      setOwnRankStatus("disconnected");
+      return;
+    }
+    const controller = new AbortController();
+    setOwnRankStatus("loading");
+    fetchLeaderboardRank(address, period, controller.signal)
+      .then((data) => {
+        setOwnRank(data);
+        setOwnRankStatus("ready");
+      })
+      .catch((e) => {
+        if (controller.signal.aborted) return;
+        setOwnRank(null);
+        setOwnRankStatus("error");
+      });
+    return () => controller.abort();
+  }, [address, isConnected, period]);
 
   useEffect(() => {
     let cancelled = false;
@@ -148,29 +222,7 @@ export default function LeaderboardPage(): JSX.Element {
         ))}
       </div>
 
-      {/* Effective date range for the selected period (F-199) */}
-      <p className="text-sm text-gray-400" data-testid="period-range" aria-live="polite">
-        {range ? (
-          <>
-            Showing bets placed from{" "}
-            <time dateTime={range.start.toISOString()} className="text-gray-200">
-              {formatRangeDate(range.start)}
-            </time>{" "}
-            to{" "}
-            <time dateTime={range.end.toISOString()} className="text-gray-200">
-              {formatRangeDate(range.end)}
-            </time>
-          </>
-        ) : (
-          <span className="text-gray-200">{rangeLabel}</span>
-        )}
-      </p>
-
-      {/* Ranking basis & tie policy (F-198) */}
-      <p className="text-xs text-gray-500" id="leaderboard-ranking-basis">
-        {RANKING_BASIS} Rows marked <span className="font-semibold text-gray-300">T-</span> share
-        that standing with another bettor.
-      </p>
+      <OwnRankPanel status={ownRankStatus} rank={ownRank} period={period} />
 
       {/* Content */}
       {isLoading ? (

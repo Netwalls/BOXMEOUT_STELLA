@@ -47,7 +47,6 @@ import {
   lifecycleLockSkipped,
 } from "../metrics";
 import { getRpcServer } from "../lib/soroban";
-import { withTimeout } from "../lib/timeout";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -97,12 +96,18 @@ export const oracleSubmissionQueue = new Queue(ORACLE_SUBMISSION_QUEUE, {
  * never be submitted twice even if this is called concurrently.
  */
 export async function enqueueOracleSubmission(marketId: string): Promise<void> {
+  // B-204 (#1757): a fresh correlation id ties this settlement operation
+  // together across submission, chain confirmation and indexing. It travels
+  // in the job payload (never logged alongside provider credentials) and is
+  // echoed on every structured log line for this operation so the pipeline
+  // can be joined end-to-end by `correlationId` even before a tx hash exists.
+  const correlationId = randomUUID();
   await oracleSubmissionQueue.add(
     "resolve_market",
-    { marketId },
+    { marketId, correlationId },
     { jobId: `resolve_market:${marketId}` }
   );
-  logger.info({ marketId }, "oracle result submission enqueued");
+  logger.info({ marketId, correlationId, stage: "submitted" }, "oracle result submission enqueued");
 }
 
 /**
@@ -111,8 +116,11 @@ export async function enqueueOracleSubmission(marketId: string): Promise<void> {
  */
 export const oracleSubmissionWorker = new Worker(
   ORACLE_SUBMISSION_QUEUE,
-  async (job: Job<{ marketId: string }>) => {
+  async (job: Job<{ marketId: string; correlationId?: string }>) => {
     const { marketId } = job.data;
+    // Older queued jobs (enqueued before B-204) may not carry a correlationId;
+    // fall back to a fresh one rather than leaving the stage field empty.
+    const correlationId = job.data.correlationId ?? randomUUID();
     const market = await db.market.findUnique({
       where: { id: marketId },
       include: { oracleResult: true },
@@ -122,11 +130,20 @@ export const oracleSubmissionWorker = new Worker(
       throw new Error(`oracle result missing for market ${marketId}`);
     }
 
+    logger.info({ marketId, correlationId, stage: "processing" }, "oracle result submission picked up by worker");
+
     const server = getRpcServer();
     const keypair = Keypair.fromSecret(ADMIN_SECRET);
-    await finalizeMarketOnChain(server, keypair, market);
+    const txHash = await finalizeMarketOnChain(server, keypair, market);
 
-    logger.info({ marketId }, "oracle result submitted on-chain");
+    // Join key for the indexer: the same txHash is logged with
+    // stage "indexed" once the indexer processes this settlement event
+    // (see handleEvent in indexer.service.ts), so submission and indexing
+    // can be correlated end-to-end via correlationId and/or txHash.
+    logger.info(
+      { marketId, correlationId, txHash, stage: "chain_confirmed" },
+      "oracle result submitted on-chain"
+    );
   },
   { connection: REDIS_CONNECTION }
 );
@@ -234,7 +251,7 @@ async function finalizeMarketOnChain(
   server: SorobanRpc.Server,
   keypair: Keypair,
   market: { id: string; contractAddress: string }
-): Promise<void> {
+): Promise<string> {
   const account = await withTimeout(
     server.getAccount(keypair.publicKey()),
     config.RPC_TIMEOUT_MS,
@@ -266,6 +283,7 @@ async function finalizeMarketOnChain(
     { marketId: market.id, txHash: result.hash },
     "market finalized on-chain"
   );
+  return result.hash;
 }
 
 // ─── Cron job implementations ─────────────────────────────────────────────────
