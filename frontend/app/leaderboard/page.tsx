@@ -14,6 +14,16 @@ import { useWallet } from "@/hooks/useWallet";
 import { truncateAddress } from "@/lib/stellar";
 import { LoadingSkeleton } from "@/components/LoadingSkeleton";
 import { CopyButton } from "@/components/CopyButton";
+import {
+  RANKING_BASIS,
+  annotateTies,
+  describeStanding,
+  formatPeriodRange,
+  formatRangeDate,
+  getPeriodRange,
+  ordinal,
+  RankedRow,
+} from "@/lib/leaderboard";
 
 // ─── Period tab config ────────────────────────────────────────────────────────
 
@@ -159,7 +169,11 @@ export default function LeaderboardPage(): JSX.Element {
 
     fetchLeaderboard(period)
       .then((data) => {
-        if (!cancelled) setEntries(data);
+        if (!cancelled) {
+          setEntries(data);
+          // The window ends when the ranking was produced; use the load time.
+          setGeneratedAt(new Date());
+        }
       })
       .catch((e) => {
         if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load leaderboard.");
@@ -172,6 +186,10 @@ export default function LeaderboardPage(): JSX.Element {
       cancelled = true;
     };
   }, [period]);
+
+  const rows = annotateTies(entries);
+  const range = getPeriodRange(period, generatedAt);
+  const rangeLabel = formatPeriodRange(period, generatedAt);
 
   return (
     <div className="container mx-auto px-4 py-8 max-w-4xl space-y-6">
@@ -233,9 +251,9 @@ export default function LeaderboardPage(): JSX.Element {
           >
             {/* Desktop table */}
             <div className="hidden sm:block overflow-x-auto rounded-xl border border-gray-700">
-              <table className="w-full text-sm">
+              <table className="w-full text-sm" aria-describedby="leaderboard-ranking-basis">
                 <caption className="sr-only">
-                  Leaderboard for the past {period === "all" ? "all time" : period}
+                  Leaderboard for {range ? `the past ${period}, ${rangeLabel}` : "all time"}
                 </caption>
                 <thead className="bg-gray-800">
                   <tr>
@@ -260,7 +278,8 @@ export default function LeaderboardPage(): JSX.Element {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-800">
-                  {entries.map((entry) => {
+                  {rows.map((row) => {
+                    const { entry } = row;
                     const winnings = (Number(BigInt(entry.totalWinnings)) / 1e7).toFixed(2);
                     const winRate =
                       entry.totalBets > 0
@@ -277,7 +296,7 @@ export default function LeaderboardPage(): JSX.Element {
                         }`}
                       >
                         <td className="px-4 py-3 text-center">
-                          <RankBadge rank={entry.rank} />
+                          <RankCell row={row} />
                         </td>
                         <td className="px-4 py-3">
                           <AddressCell address={entry.address} />
@@ -303,7 +322,8 @@ export default function LeaderboardPage(): JSX.Element {
 
             {/* Mobile card list */}
             <div className="sm:hidden space-y-3">
-              {entries.map((entry) => {
+              {rows.map((row) => {
+                const { entry } = row;
                 const winnings = (Number(BigInt(entry.totalWinnings)) / 1e7).toFixed(2);
                 const winRate =
                   entry.totalBets > 0
@@ -320,7 +340,7 @@ export default function LeaderboardPage(): JSX.Element {
                     }`}
                   >
                     <div className="flex items-center justify-between mb-2">
-                      <RankBadge rank={entry.rank} />
+                      <RankCell row={row} />
                       <span className="font-bold text-amber-400">{winnings} XLM</span>
                     </div>
                     <div className="mb-2">
