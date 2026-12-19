@@ -2,6 +2,12 @@ import React from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { CreateMarketForm, formatUtcPreview, type CreateMarketFormData } from "./CreateMarketForm";
+import {
+  MARKET_DRAFT_FIELDS,
+  MARKET_DRAFT_KIND,
+  MARKET_DRAFT_SCHEMA_VERSION,
+  parseMarketDraft,
+} from "@/lib/marketDraftExport";
 
 // Real valid Ed25519 Stellar public key
 const VALID_ORACLE = "GDQ2Z36EATKI3C626APARVCSMIFVYOSZD74O3BKUW2HBV6WWFKY3TRFU";
@@ -138,5 +144,66 @@ describe("CreateMarketForm validation", () => {
         oracleAddress: VALID_ORACLE,
       })
     );
+  });
+});
+
+describe("CreateMarketForm draft export (#1696)", () => {
+  it("disables export while empty and links the privacy hint via aria-describedby", () => {
+    render(<CreateMarketForm onSubmit={jest.fn()} onExportDraft={jest.fn()} />);
+
+    const exportBtn = screen.getByRole("button", { name: /export draft \(json\)/i });
+    expect(exportBtn).toBeDisabled();
+    expect(exportBtn).toHaveAttribute("aria-describedby", "export-draft-hint");
+  });
+
+  it("exports an incomplete draft as versioned JSON with only editable fields", async () => {
+    const user = userEvent.setup();
+    const onExportDraft = jest.fn();
+    render(<CreateMarketForm onSubmit={jest.fn()} onExportDraft={onExportDraft} />);
+
+    await user.type(screen.getByPlaceholderText(/muhammad ali/i), "Tyson Fury");
+    await user.type(screen.getByPlaceholderText(/joe frazier/i), "Oleksandr Usyk");
+    await user.type(screen.getByPlaceholderText("e.g. 56-5"), "34-1-1");
+    await user.type(screen.getAllByPlaceholderText("e.g. USA")[0]!, "UK");
+    await user.type(screen.getAllByPlaceholderText("e.g. Heavyweight")[0]!, "Heavyweight");
+    await user.type(screen.getByPlaceholderText("e.g. 32-4"), "22-0");
+    await user.type(screen.getAllByPlaceholderText("e.g. USA")[1]!, "Ukraine");
+    await user.type(screen.getAllByPlaceholderText("e.g. Heavyweight")[1]!, "Heavyweight");
+    await user.type(screen.getByLabelText(/fight date \/ time/i), "2026-12-25T22:00");
+    await user.type(screen.getByLabelText(/betting closes at/i), "2026-12-25T20:00");
+
+    const exportBtn = screen.getByRole("button", { name: /export draft \(json\)/i });
+    expect(exportBtn).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: /create market/i })).toBeDisabled();
+
+    await user.click(exportBtn);
+
+    expect(onExportDraft).toHaveBeenCalledTimes(1);
+    const [json, filename] = onExportDraft.mock.calls[0] as [string, string];
+    expect(filename).toBe("market-draft-tyson-fury-vs-oleksandr-usyk.json");
+
+    const parsed = JSON.parse(json) as {
+      kind: string;
+      schemaVersion: number;
+      draft: Record<string, string>;
+    };
+    expect(parsed.kind).toBe(MARKET_DRAFT_KIND);
+    expect(parsed.schemaVersion).toBe(MARKET_DRAFT_SCHEMA_VERSION);
+    expect(Object.keys(parsed.draft)).toEqual([...MARKET_DRAFT_FIELDS]);
+    expect(json).not.toMatch(/walletAddress|secretKey|privateKey|signature|signedXdr|txHash/i);
+
+    expect(parseMarketDraft(json)).toEqual({
+      fighterAName: "Tyson Fury",
+      fighterARecord: "34-1-1",
+      fighterANationality: "UK",
+      fighterAWeightClass: "Heavyweight",
+      fighterBName: "Oleksandr Usyk",
+      fighterBRecord: "22-0",
+      fighterBNationality: "Ukraine",
+      fighterBWeightClass: "Heavyweight",
+      scheduledAt: "2026-12-25T22:00",
+      bettingEndsAt: "2026-12-25T20:00",
+      oracleAddress: "",
+    });
   });
 });
