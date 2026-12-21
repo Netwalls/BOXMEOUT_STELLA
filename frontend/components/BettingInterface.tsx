@@ -5,88 +5,9 @@ import { X } from "lucide-react";
 import { Bet, BetSide, Market } from "@/lib/api";
 import { BetAmountInput } from "./BetAmountInput";
 import { usePlaceBet } from "@/hooks/usePlaceBet";
+import { useMarketBets, type PendingIndexedBet } from "@/hooks/useMarketBets";
 import { useToast } from "@/components/ToastProvider";
-import {
-  formatBps,
-  usePoolShareEstimate,
-  type MarketPools,
-  type PoolShareEstimate,
-  type PoolSplit,
-} from "@/hooks/usePayoutEstimate";
-
-/** Parses the market's string pools; null when either can't be read. */
-function readPools(market: Market): MarketPools | null {
-  try {
-    return { poolA: BigInt(market.poolA), poolB: BigInt(market.poolB) };
-  } catch {
-    return null;
-  }
-}
-
-/** Stake in stroops from the entered XLM amount; null when not a positive number. */
-function toStroops(amount: string): bigint | null {
-  const parsed = parseFloat(amount);
-  if (!Number.isFinite(parsed) || parsed <= 0) return null;
-  return BigInt(Math.round(parsed * 1e7));
-}
-
-function SplitText({ market, split }: { market: Market; split: PoolSplit }) {
-  return (
-    <span className="tabular-nums">
-      {market.fighterA.name} {formatBps(split.aBps)} · {market.fighterB.name} {formatBps(split.bBps)}
-    </span>
-  );
-}
-
-/**
- * #1690 — the current pool split next to the estimated split after the
- * selected bet. Empty pools and missing inputs show text, never NaN.
- */
-function PoolSharePreview({
-  market,
-  poolShares,
-}: {
-  market: Market;
-  poolShares: PoolShareEstimate;
-}): JSX.Element {
-  return (
-    <dl className="rounded-lg bg-gray-900/60 p-3 text-sm text-gray-300 space-y-1" data-testid="pool-shares">
-      <div className="flex flex-wrap justify-between gap-x-2">
-        <dt>Current pool split</dt>
-        <dd className="text-white" data-testid="pool-current">
-          {!poolShares.available ? (
-            <span className="text-gray-400">Unavailable</span>
-          ) : poolShares.current ? (
-            <SplitText market={market} split={poolShares.current} />
-          ) : (
-            <span className="text-gray-400">No bets yet</span>
-          )}
-        </dd>
-      </div>
-      <div className="flex flex-wrap justify-between gap-x-2">
-        <dt>
-          After your bet <span className="text-xs text-gray-500">(estimate)</span>
-        </dt>
-        <dd className="text-amber-300" data-testid="pool-after">
-          {!poolShares.available ? (
-            <span className="text-gray-400">Unavailable</span>
-          ) : poolShares.afterBet ? (
-            <>
-              ≈ <SplitText market={market} split={poolShares.afterBet} />
-            </>
-          ) : (
-            <span className="text-gray-400">Pick a fighter and enter a stake</span>
-          )}
-        </dd>
-      </div>
-      {poolShares.afterBet && (
-        <p className="text-xs text-gray-500">
-          Estimate only. Other bets placed before yours confirms will change the final split.
-        </p>
-      )}
-    </dl>
-  );
-}
+import { stellarExpertTxUrl, truncateAddress } from "@/lib/stellar";
 
 export interface BettingInterfaceProps {
   market: Market;
@@ -112,6 +33,64 @@ interface FeeEstimate {
   payout: number;
 }
 
+// ─── Pending indexing notice ──────────────────────────────────────────────────
+
+/**
+ * Shown after a bet is confirmed on-chain but before the indexer has added it
+ * to the market feed. Always shows the original transaction reference so the
+ * user can verify the bet even if indexing is slow.
+ */
+export function PendingIndexingNotice({
+  pending,
+}: {
+  pending: PendingIndexedBet[];
+}): JSX.Element | null {
+  if (pending.length === 0) return null;
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label="Bets awaiting indexing"
+      data-testid="pending-indexing"
+    >
+      <ul className="space-y-2">
+        {pending.map((p) => (
+          <li
+            key={p.txHash}
+            data-stage={p.stage}
+            className={`rounded-lg border p-3 text-sm ${
+              p.stage === "prolonged"
+                ? "border-yellow-700 bg-yellow-900/20 text-yellow-200"
+                : "border-gray-700 bg-gray-900/60 text-gray-300"
+            }`}
+          >
+            <p>
+              {p.stage === "prolonged"
+                ? "Your bet is confirmed on-chain, but indexing is taking longer than usual. It will appear in market activity once indexed."
+                : "Bet confirmed. Waiting for it to appear in market activity…"}
+            </p>
+            <p className="mt-1 text-xs">
+              Transaction:{" "}
+              <a
+                href={stellarExpertTxUrl(p.txHash)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-mono text-amber-400 underline"
+                title={p.txHash}
+                data-testid="pending-tx-ref"
+                data-tx-hash={p.txHash}
+              >
+                {truncateAddress(p.txHash)}
+                <span className="sr-only"> (full hash {p.txHash}, opens in a new tab)</span>
+              </a>
+            </p>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 // ─── Shared form content ──────────────────────────────────────────────────────
 
 interface BetFormBodyProps {
@@ -127,7 +106,7 @@ interface BetFormBodyProps {
   headingId: string;
   sideGroupId: string;
   estimate: FeeEstimate | null;
-  poolShares: PoolShareEstimate;
+  pendingIndexing: PendingIndexedBet[];
 }
 
 const focusRing =
@@ -146,13 +125,15 @@ function BetFormBody({
   headingId,
   sideGroupId,
   estimate,
-  poolShares,
+  pendingIndexing,
 }: BetFormBodyProps) {
   return (
     <section aria-labelledby={headingId} className="space-y-4">
       <h2 id={headingId} className="text-base font-semibold text-white">
         Place Bet
       </h2>
+
+      <PendingIndexingNotice pending={pendingIndexing} />
 
       {/* Live status region */}
       <div role="status" aria-live="polite" className="empty:hidden">
@@ -338,6 +319,7 @@ export function BettingInterface({ market, onBetPlaced }: BettingInterfaceProps)
   const [sheetOpen, setSheetOpen] = useState(false);
 
   const { placeBet, isLoading } = usePlaceBet(market.id, market.contractAddress);
+  const { pendingIndexing, trackPendingBet } = useMarketBets(market.id);
   const { addToast: showToast } = useToast();
 
   const sheetRef = useRef<HTMLDivElement>(null);
@@ -375,6 +357,8 @@ export function BettingInterface({ market, onBetPlaced }: BettingInterfaceProps)
     try {
       const bet = await placeBet(side, xlmUnits);
       showToast("Bet confirmed successfully!", "success");
+      // Bet ids are tx hashes; show "pending indexing" until the feed has it.
+      if (bet?.id) trackPendingBet(bet.id);
       onBetPlaced(bet);
       setSide(null);
       setAmount("");
@@ -382,7 +366,7 @@ export function BettingInterface({ market, onBetPlaced }: BettingInterfaceProps)
     } catch (e) {
       showToast(e instanceof Error ? e.message : "Transaction failed.", "error");
     }
-  }, [side, amount, allDisabled, placeBet, onBetPlaced, showToast]);
+  }, [side, amount, allDisabled, placeBet, onBetPlaced, showToast, trackPendingBet]);
 
   // Escape key closes the sheet
   useEffect(() => {
@@ -417,7 +401,7 @@ export function BettingInterface({ market, onBetPlaced }: BettingInterfaceProps)
     marketClosed,
     onSubmit: handleSubmit,
     estimate,
-    poolShares,
+    pendingIndexing,
   };
 
   return (
@@ -429,6 +413,12 @@ export function BettingInterface({ market, onBetPlaced }: BettingInterfaceProps)
 
       {/* ── Mobile: sticky "Place Bet" trigger bar ─────────────────────── */}
       <div className="sm:hidden fixed bottom-0 inset-x-0 z-40 px-4 pb-4 pt-3 bg-gradient-to-t from-gray-950 via-gray-950/95 to-transparent">
+        {/* The sheet closes on success, so surface indexing status here too */}
+        {!sheetOpen && pendingIndexing.length > 0 && (
+          <div className="mb-3">
+            <PendingIndexingNotice pending={pendingIndexing} />
+          </div>
+        )}
         <button
           type="button"
           onClick={() => setSheetOpen(true)}

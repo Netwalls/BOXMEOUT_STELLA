@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type MouseEvent } from "react";
 import { PortfolioTable } from "@/components/PortfolioTable";
 import { LoadingSkeleton } from "@/components/LoadingSkeleton";
 import { WalletConnectButton } from "@/components/WalletConnectButton";
@@ -97,6 +97,50 @@ function StatTile({ label, value, valueClass = "text-white" }: StatTileProps) {
       <p className="text-xs text-gray-400 uppercase tracking-wider">{label}</p>
       <p className={`text-xl font-bold mt-1 ${valueClass}`}>{value}</p>
     </div>
+  );
+}
+
+// ─── Section jump links ──────────────────────────────────────────────────────
+
+const PORTFOLIO_SECTIONS = [
+  { id: "portfolio-summary-heading", label: "Summary" },
+  { id: "portfolio-positions-heading", label: "Positions" },
+  { id: "activity-heading", label: "Activity" },
+] as const;
+
+/**
+ * Moves keyboard focus to a section heading. Headings carry tabIndex={-1} so
+ * they can take programmatic focus without becoming extra Tab stops; the next
+ * Tab continues from inside that section.
+ */
+function focusSection(event: MouseEvent<HTMLAnchorElement>, id: string): void {
+  const target = document.getElementById(id);
+  if (!target) return; // fall back to the native in-page anchor
+  event.preventDefault();
+  target.focus({ preventScroll: true });
+  target.scrollIntoView?.({ block: "start" });
+  if (typeof window !== "undefined" && window.history?.replaceState) {
+    window.history.replaceState(null, "", `#${id}`);
+  }
+}
+
+function SectionJumpLinks() {
+  return (
+    <nav aria-label="Portfolio sections">
+      <ul className="flex flex-wrap gap-2 text-sm">
+        {PORTFOLIO_SECTIONS.map(({ id, label }) => (
+          <li key={id}>
+            <a
+              href={`#${id}`}
+              onClick={(e) => focusSection(e, id)}
+              className="inline-flex items-center rounded-full border border-gray-700 bg-gray-800 px-3 py-1.5 text-gray-300 hover:text-white hover:border-gray-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            >
+              Jump to {label}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </nav>
   );
 }
 
@@ -270,38 +314,55 @@ export default function PortfolioPage() {
         </>
       ) : (
         <>
-          {summary && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-              <StatTile label="Total Staked" value={`${xlm(summary.totalStaked)} XLM`} />
-              <StatTile label="Total Won" value={`${xlm(summary.totalWinnings)} XLM`} />
-              <StatTile label="Claimable Now" value={`${xlm(summary.pendingClaims)} XLM`} />
-              <StatTile label="Net PnL" value={pnlLabel} valueClass={pnlClass} />
-              <StatTile
-                label="ROI"
-                value={`${(summary.roi * 100).toFixed(1)}%`}
-                valueClass={summary.roi >= 0 ? "text-green-400" : "text-red-400"}
-              />
-              <StatTile
-                label="Win Rate"
-                value={`${(wr * 100).toFixed(1)}%`}
-                valueClass={wr >= 0.5 ? "text-green-400" : "text-gray-300"}
-              />
-            </div>
-          )}
+          <SectionJumpLinks />
 
-          {bets.length > 0 && (
-            <section aria-labelledby="portfolio-totals-heading" className="space-y-3">
-              <h2 id="portfolio-totals-heading" className="text-lg font-semibold text-white">
-                Totals
-              </h2>
-              <PortfolioTotals bets={bets} markets={marketsMap} />
-            </section>
-          )}
+          <section aria-labelledby="portfolio-summary-heading" className="space-y-3">
+            <h2
+              id="portfolio-summary-heading"
+              tabIndex={-1}
+              className="text-lg font-semibold text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
+            >
+              Summary
+            </h2>
+            {summary ? (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                <StatTile label="Total Staked" value={`${xlm(summary.totalStaked)} XLM`} />
+                <StatTile label="Total Won" value={`${xlm(summary.totalWinnings)} XLM`} />
+                <StatTile label="Pending Claims" value={`${xlm(summary.pendingClaims)} XLM`} />
+                <StatTile label="Net PnL" value={pnlLabel} valueClass={pnlClass} />
+                <StatTile
+                  label="ROI"
+                  value={`${(summary.roi * 100).toFixed(1)}%`}
+                  valueClass={summary.roi >= 0 ? "text-green-400" : "text-red-400"}
+                />
+                <StatTile
+                  label="Win Rate"
+                  value={`${(wr * 100).toFixed(1)}%`}
+                  valueClass={wr >= 0.5 ? "text-green-400" : "text-gray-300"}
+                />
+              </div>
+            ) : (
+              <p className="text-sm text-gray-500">No summary available yet.</p>
+            )}
+          </section>
 
-          <PortfolioTable bets={bets} markets={marketsMap} onClaimSuccess={refetch} />
+          <section aria-labelledby="portfolio-positions-heading" className="space-y-3">
+            <h2
+              id="portfolio-positions-heading"
+              tabIndex={-1}
+              className="text-lg font-semibold text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
+            >
+              Positions
+            </h2>
+            <PortfolioTable bets={bets} markets={marketsMap} onClaimSuccess={refetch} />
+          </section>
 
           <section aria-labelledby="activity-heading" className="space-y-3">
-            <h2 id="activity-heading" className="text-lg font-semibold text-white">
+            <h2
+              id="activity-heading"
+              tabIndex={-1}
+              className="text-lg font-semibold text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
+            >
               Activity
             </h2>
             <ActivityFeed

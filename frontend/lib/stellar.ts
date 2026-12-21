@@ -105,6 +105,44 @@ export function stellarExpertTxUrl(txHash: string): string {
   return `${STELLAR_EXPERT_BASE_URL}/tx/${txHash}`;
 }
 
+/** A Stellar transaction hash: 32 bytes as 64 hex characters. */
+const TX_HASH_RE = /^[0-9a-fA-F]{64}$/;
+
+/** Reports whether `hash` looks like a valid Stellar transaction hash. */
+export function isValidTxHash(hash: string | null | undefined): hash is string {
+  return typeof hash === "string" && TX_HASH_RE.test(hash.trim());
+}
+
+/**
+ * Explorer base URL for a network name. Mainnet ("mainnet"/"public") uses the
+ * public explorer; testnet and futurenet get their own; anything else falls
+ * back to testnet so a misconfiguration never points at real funds.
+ */
+export function explorerBaseUrl(network: string = NETWORK_NAME): string {
+  switch (network.toLowerCase()) {
+    case "mainnet":
+    case "public":
+      return "https://stellar.expert/explorer/public";
+    case "futurenet":
+      return "https://stellar.expert/explorer/futurenet";
+    default:
+      return "https://stellar.expert/explorer/testnet";
+  }
+}
+
+/**
+ * Network-aware explorer link for a settlement transaction. Returns `null`
+ * when the hash is missing or malformed so callers can render a consistent
+ * "unavailable" state instead of a broken link.
+ */
+export function settlementExplorerUrl(
+  txHash: string | null | undefined,
+  network: string = NETWORK_NAME
+): string | null {
+  if (!isValidTxHash(txHash)) return null;
+  return `${explorerBaseUrl(network)}/tx/${txHash.trim().toLowerCase()}`;
+}
+
 /**
  * Builds a stellar.expert URL for a given contract address / ID.
  */

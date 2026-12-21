@@ -64,7 +64,12 @@ const BoxRecFightSchema = z.object({
   winner: z.string().min(1),
   method: z.string(),
   round: z.number().int().nonnegative(),
-  reportedAt: z.string().refine((s) => !Number.isNaN(Date.parse(s)), "invalid date"),
+  // B-180 (#1733): provider update metadata. Optional: providers that omit it
+  // are treated as unversioned and can never displace a candidate.
+  reportedAt: z
+    .string()
+    .refine((s) => !Number.isNaN(Date.parse(s)), "invalid date")
+    .optional(),
 });
 
 export interface ExternalFightResult {
@@ -73,8 +78,51 @@ export interface ExternalFightResult {
   method: string;   // e.g. "KO", "TKO", "Decision"
   round: number;
   source: string;
-  reportedAt: Date;
+  /** Provider update time (B-180). Null when the provider sent none. */
+  reportedAt: Date | null;
 }
+
+/**
+ * B-179 (#1732): provenance attached to an imported fight result.
+ * All fields are optional so older rows (and non-imported results) read fine.
+ */
+export interface ResultProvenance {
+  provider?: string | null;
+  externalEventRef?: string | null;
+  retrievedAt?: Date | null;
+}
+
+/**
+ * B-179 (#1732): normalizes provenance from an external result, tolerating
+ * absent fields. Returns `undefined` for any field that is not available so
+ * Prisma leaves the column untouched/null.
+ */
+export function provenanceFromExternalResult(
+  result: ExternalFightResult | null | undefined,
+): ResultProvenance {
+  if (!result) return {};
+  return {
+    provider: result.provider ?? null,
+    externalEventRef: result.externalEventRef ?? result.matchId ?? null,
+    retrievedAt: result.retrievedAt ?? new Date(),
+  };
+}
+
+/**
+ * B-179 (#1732): reads provenance from an OracleResult row, tolerating older
+ * rows where the provenance columns are null/absent.
+ */
+export function readResultProvenance(
+  row: Partial<OracleResult> | null | undefined,
+): ResultProvenance {
+  if (!row) return {};
+  return {
+    provider: (row as { provider?: string | null }).provider ?? null,
+    externalEventRef: (row as { externalEventRef?: string | null }).externalEventRef ?? null,
+    retrievedAt: (row as { retrievedAt?: Date | null }).retrievedAt ?? null,
+  };
+}
+=======
 
 /**
  * Records a fight result from an authorized oracle or admin.
@@ -236,6 +284,13 @@ export async function confirmFightResult(
       `Quorum not reached for market ${oracleResult.marketId}: ${agreeing}/${ORACLE_QUORUM} agreeing reports`,
     );
   }
+
+  // B-182 (#1735): snapshot the policy this decision was made under. Written
+  // once: a repeat confirmation under a changed threshold must not rewrite it.
+  await prisma.oracleResult.updateMany({
+    where: { id: oracle_result_id, quorumThreshold: null },
+    data: { quorumThreshold: ORACLE_QUORUM, quorumAgreeingReports: agreeing },
+  });
 
   logger.info({ oracle_result_id, admin }, "oracle result confirmed");
 
@@ -482,8 +537,73 @@ export async function fetchExternalResult(
     method: data.method,
     round: data.round,
     source: BOXREC_API_URL,
-    reportedAt: new Date(data.reportedAt),
+    reportedAt: data.reportedAt ? new Date(data.reportedAt) : null,
   };
+}
+
+/**
+ * B-179 (#1732): imports an external fight result for a market, persisting
+ * provenance (provider identity, external event reference, retrieval time)
+ * alongside the result when available.
+ *
+ * Idempotent: keyed by `marketId` via upsert, so repeated imports update the
+ * existing row rather than creating duplicates. Provenance fields are only
+ * written when present, so older rows with null provenance remain readable.
+ */
+export async function importExternalFightResult(
+  market_id: string,
+  result: ExternalFightResult,
+  reporter: string = "external-import",
+  db: PrismaClient = prisma,
+): Promise<OracleResult> {
+  const market = await db.market.findUnique({ where: { id: market_id } });
+  if (!market) {
+    throw new Error(`Market not found: ${market_id}`);
+  }
+
+  const outcome = mapWinnerToOutcome(result.winner);
+  const provenance = provenanceFromExternalResult(result);
+
+  const provenanceData = {
+    ...(provenance.provider !== undefined ? { provider: provenance.provider } : {}),
+    ...(provenance.externalEventRef !== undefined
+      ? { externalEventRef: provenance.externalEventRef }
+      : {}),
+    ...(provenance.retrievedAt !== undefined ? { retrievedAt: provenance.retrievedAt } : {}),
+  };
+
+  const oracleResult = await db.oracleResult.upsert({
+    where: { marketId: market_id },
+    create: {
+      marketId: market_id,
+      reportedBy: reporter,
+      outcome,
+      source: result.source,
+      confirmed: false,
+      ...provenanceData,
+    },
+    update: {
+      reportedBy: reporter,
+      outcome,
+      source: result.source,
+      ...provenanceData,
+    },
+  });
+
+  logger.info(
+    {
+      marketId: market_id,
+      oracleResultId: oracleResult.id,
+      outcome,
+      source: result.source,
+      provider: provenance.provider ?? null,
+      externalEventRef: provenance.externalEventRef ?? null,
+      retrievedAt: provenance.retrievedAt ?? null,
+    },
+    "importExternalFightResult: external result imported with provenance",
+  );
+
+  return oracleResult;
 }
 
 /**
@@ -554,6 +674,122 @@ export async function listMarketOracleReports(market_id: string): Promise<Oracle
     where: { marketId: market_id },
     orderBy: { reportedAt: "asc" },
   });
+}
+
+// ─── B-181 / #1734: quorum visibility for operators ────────────────────────
+
+const QUORUM_OUTCOMES: readonly Outcome[] = ["FighterA", "FighterB", "Draw", "NoContest"];
+
+export interface OracleQuorumTally {
+  reportCount: number;
+  outcomeCounts: Record<Outcome, number>;
+  leadingOutcome: Outcome | null;
+  leadingCount: number;
+  quorumReached: boolean;
+  /** True when reports name more than one outcome. */
+  conflicting: boolean;
+  /** Eligible reports from oracles now disabled. Counted, as quorum counts them. */
+  disabledOracleReports: number;
+}
+
+/**
+ * Pure tally with the same eligibility as confirmFightResult(): every stored
+ * report counts toward the outcome it names, and quorum needs `threshold`
+ * agreeing reports for one outcome.
+ */
+export function tallyOracleReports(
+  reports: ReadonlyArray<{ reportedBy: string; outcome: Outcome }>,
+  disabledReporters: ReadonlySet<string>,
+  threshold: number,
+): OracleQuorumTally {
+  const outcomeCounts = Object.fromEntries(
+    QUORUM_OUTCOMES.map((outcome) => [outcome, 0]),
+  ) as Record<Outcome, number>;
+  let disabledOracleReports = 0;
+
+  for (const report of reports) {
+    outcomeCounts[report.outcome] += 1;
+    if (disabledReporters.has(report.reportedBy)) disabledOracleReports += 1;
+  }
+
+  let leadingOutcome: Outcome | null = null;
+  let leadingCount = 0;
+  for (const outcome of QUORUM_OUTCOMES) {
+    if (outcomeCounts[outcome] > leadingCount) {
+      leadingOutcome = outcome;
+      leadingCount = outcomeCounts[outcome];
+    }
+  }
+
+  return {
+    reportCount: reports.length,
+    outcomeCounts,
+    leadingOutcome,
+    leadingCount,
+    quorumReached: leadingCount > 0 && leadingCount >= threshold,
+    conflicting: QUORUM_OUTCOMES.filter((o) => outcomeCounts[o] > 0).length > 1,
+    disabledOracleReports,
+  };
+}
+
+export interface OracleQuorumStatus extends OracleQuorumTally {
+  marketId: string;
+  /** Threshold from current configuration. */
+  threshold: number;
+  decision: {
+    outcome: Outcome;
+    confirmed: boolean;
+    reportedBy: string;
+    /** Policy recorded at confirmation (B-182); null when none was recorded. */
+    policy: { threshold: number; agreeingReports: number } | null;
+  } | null;
+}
+
+/**
+ * Operator view of why a market has or has not reached quorum. Returns null
+ * when the market does not exist. An empty report set yields zero counts.
+ */
+export async function getOracleQuorumStatus(market_id: string): Promise<OracleQuorumStatus | null> {
+  const market = await prisma.market.findUnique({ where: { id: market_id }, select: { id: true } });
+  if (!market) return null;
+
+  const [reports, decision] = await Promise.all([
+    prisma.oracleReport.findMany({
+      where: { marketId: market_id },
+      select: { reportedBy: true, outcome: true },
+    }),
+    prisma.oracleResult.findUnique({ where: { marketId: market_id } }),
+  ]);
+
+  const reporters = [...new Set(reports.map((r) => r.reportedBy))];
+  const registered =
+    reporters.length === 0
+      ? []
+      : await prisma.oracle.findMany({
+          where: { address: { in: reporters } },
+          select: { address: true, active: true },
+        });
+  const disabledReporters = new Set(registered.filter((o) => !o.active).map((o) => o.address));
+
+  return {
+    marketId: market_id,
+    threshold: ORACLE_QUORUM,
+    ...tallyOracleReports(reports, disabledReporters, ORACLE_QUORUM),
+    decision: decision
+      ? {
+          outcome: decision.outcome,
+          confirmed: decision.confirmed,
+          reportedBy: decision.reportedBy,
+          policy:
+            decision.quorumThreshold !== null && decision.quorumAgreeingReports !== null
+              ? {
+                  threshold: decision.quorumThreshold,
+                  agreeingReports: decision.quorumAgreeingReports,
+                }
+              : null,
+        }
+      : null,
+  };
 }
 
 /**
@@ -781,6 +1017,30 @@ function mapWinnerToOutcome(winner: ExternalFightResult["winner"]): Outcome {
   return map[winner];
 }
 
+/**
+ * B-180 (#1733): the hit with the newest provider update time. Hits without
+ * update metadata rank last; ties keep feed priority order.
+ */
+function pickNewestHit(
+  hits: Array<{ feed: FeedSource; result: ExternalFightResult }>,
+): { feed: FeedSource; result: ExternalFightResult } {
+  let best = hits[0];
+  for (const hit of hits.slice(1)) {
+    const bestAt = best.result.reportedAt?.getTime() ?? Number.NEGATIVE_INFINITY;
+    const hitAt = hit.result.reportedAt?.getTime() ?? Number.NEGATIVE_INFINITY;
+    if (hitAt > bestAt) best = hit;
+  }
+  return best;
+}
+
+/**
+ * B-180 (#1733): true only when both timestamps are known and the incoming
+ * provider update is strictly newer than the stored one.
+ */
+export function isNewerProviderUpdate(incoming: Date | null, stored: Date | null): boolean {
+  return incoming !== null && stored !== null && incoming.getTime() > stored.getTime();
+}
+
 export interface PollOptions {
   /** Whitelisted data sources to query. Defaults to BoxRec. */
   feeds?: FeedSource[];
@@ -835,18 +1095,12 @@ export async function pollExternalResultFeeds(
   const queued: CandidateResolution[] = [];
 
   for (const market of pendingMarkets) {
-    // Skip markets that already have a pending (unconfirmed) candidate so we
-    // don't create duplicate rows on repeated polls.
+    // An existing unconfirmed candidate is never duplicated; it is replaced
+    // only by a strictly newer provider update (B-180, see guard below).
     const existingResult = await db.oracleResult.findUnique({
       where: { marketId: market.id },
     });
-    if (existingResult) {
-      logger.debug(
-        { marketId: market.id, oracleResultId: existingResult.id },
-        "pollExternalResultFeeds: skipping market — unconfirmed candidate already exists",
-      );
-      continue;
-    }
+    if (existingResult?.confirmed) continue;
 
     // Query every feed in parallel, capturing both results and errors.
     const feedResults = await Promise.allSettled(
@@ -887,24 +1141,53 @@ export async function pollExternalResultFeeds(
       continue;
     }
 
-    // Use the first available result as the candidate (sources are ordered by
-    // priority in the feeds array).  Confidence is the fraction of sources
-    // that returned a result — surfaced in the audit log only.
-    const primary = hits[0];
+    // B-180 (#1733): take the hit with the newest provider update rather than
+    // the first in feed order. Confidence is the fraction of sources that
+    // returned a result — surfaced in the audit log only.
+    const primary = pickNewestHit(hits);
     const confidence = hits.length / feeds.length;
     const outcome = mapWinnerToOutcome(primary.result.winner);
     const reporter = `poll:${primary.feed.name}`;
+    const incomingAt = primary.result.reportedAt;
 
-    // Queue as unconfirmed — admin MUST call confirmFightResult() to proceed.
-    const oracleResult = await db.oracleResult.create({
-      data: {
-        marketId: market.id,
-        reportedBy: reporter,
-        outcome,
-        source: primary.result.source,
-        confirmed: false, // Explicit: never auto-confirms.
-      },
-    });
+    let oracleResult: OracleResult;
+    if (existingResult) {
+      // B-180: a stored candidate is kept unless the provider's update is
+      // strictly newer. Absent or equal timestamps never displace it.
+      if (!isNewerProviderUpdate(incomingAt, existingResult.providerReportedAt)) {
+        logger.info(
+          {
+            marketId: market.id,
+            oracleResultId: existingResult.id,
+            incomingReportedAt: incomingAt,
+            storedReportedAt: existingResult.providerReportedAt,
+          },
+          "pollExternalResultFeeds: stale or unversioned result ignored, keeping accepted candidate",
+        );
+        continue;
+      }
+      oracleResult = await db.oracleResult.update({
+        where: { id: existingResult.id },
+        data: {
+          reportedBy: reporter,
+          outcome,
+          source: primary.result.source,
+          providerReportedAt: incomingAt,
+        },
+      });
+    } else {
+      // Queue as unconfirmed — admin MUST call confirmFightResult() to proceed.
+      oracleResult = await db.oracleResult.create({
+        data: {
+          marketId: market.id,
+          reportedBy: reporter,
+          outcome,
+          source: primary.result.source,
+          confirmed: false, // Explicit: never auto-confirms.
+          providerReportedAt: incomingAt,
+        },
+      });
+    }
 
     const candidate: CandidateResolution = {
       marketId: market.id,
@@ -926,6 +1209,9 @@ export async function pollExternalResultFeeds(
         method: primary.result.method,
         round: primary.result.round,
         reportedAt: primary.result.reportedAt,
+        provider: provenance.provider ?? null,
+        externalEventRef: provenance.externalEventRef ?? null,
+        retrievedAt: provenance.retrievedAt ?? null,
       },
       "pollExternalResultFeeds: candidate resolution queued — awaiting admin confirmation",
     );

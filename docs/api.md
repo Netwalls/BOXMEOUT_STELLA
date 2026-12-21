@@ -104,6 +104,31 @@ The environment variable names and header names are consistent across code and c
 
 ---
 
+## Recoverable errors (B-202)
+
+Every non-2xx response uses the `{ error: { code, message, details?, requestId? } }` envelope
+(`Error` schema, `backend/src/api/response.ts`). The codes below are recoverable — a client can
+retry or resubmit without human intervention — and have worked examples in
+`backend/src/api/openapi.json` under `components.examples` (`ValidationErrorExample`,
+`InvalidStateExample`, `RateLimitedExample`, `ServiceUnavailableExample`):
+
+| Code | Status | Recovery |
+| ---- | ------ | -------- |
+| `VALIDATION_ERROR` | 400 | Fix the field(s) in `error.details` and resubmit immediately. |
+| `INVALID_STATE` | 409 | The resource (e.g. a market) changed state — refetch it and stop retrying the same write. |
+| `RATE_LIMITED` | 429 | Wait `Retry-After` seconds (also in `error.details.retryAfter`), then retry the identical request. |
+| `SERVICE_UNAVAILABLE` / `RATE_LIMIT_UNAVAILABLE` | 503 | Transient outage of the API or a dependency (e.g. Redis). Retry with backoff; honor `Retry-After` if present. |
+
+Example `RATE_LIMITED` response:
+
+```json
+{ "error": { "code": "RATE_LIMITED", "message": "Too many requests", "details": { "retryAfter": 60 }, "requestId": "req_3a8d5f12c7" } }
+```
+
+with header `Retry-After: 60`.
+
+---
+
 ## Pagination
 
 Every list endpoint follows one of two rules. Pick the rule by the shape of the data:
@@ -465,6 +490,8 @@ Platform-wide totals: `totalVolume` (sum of market pools), `totalPaidOut` (sum o
 | ------ | ---- | ----------- |
 | GET | `/api/leaderboard` | Top bettors ranked by realised profit. Query: `period=7d\|30d\|all` (default `all`, invalid values return `400`), `limit?` (max 100). Returns an array of entries. |
 
+| GET | `/api/leaderboard/rank/:address` | One wallet's rank among qualifying bettors (not limited to the displayed page). Query: `period=7d\|30d\|all` (default `all`). Returns `{ data: { period, minBets, rankedBettors, entry } }`; `entry` is `null` when unranked. Per-wallet, sent with `Cache-Control: private, no-store`. |
+
 `GET /api/bets/leaderboard` is a deprecated alias that still responds, with a `Deprecation` header pointing to `/api/leaderboard`. Remove callers before it is dropped.
 
 ## Admin
@@ -476,9 +503,10 @@ Platform-wide totals: `totalVolume` (sum of market pools), `totalPaidOut` (sum o
 | POST | `/api/admin/markets/:id/resolve` | Force-resolve a market. Requires admin authentication. |
 | GET | `/api/admin/webhooks` | List outbound webhook endpoints (secrets are not returned). Requires admin authentication. |
 | POST | `/api/admin/webhooks` | Create an endpoint `{ url, eventTypes }`. The `secret` is returned once, in this response. Requires admin authentication. |
-| PATCH | `/api/admin/webhooks/:id` | Update `url`, `eventTypes` or `active`. Requires admin authentication. |
+| PATCH | `/api/admin/webhooks/:id` | Update `url`, `eventTypes`, `active` or `pauseReason` (with `active: false`). Requires admin authentication. |
 | DELETE | `/api/admin/webhooks/:id` | Delete an endpoint and its delivery log. Requires admin authentication. |
-| GET | `/api/admin/webhooks/:id/deliveries` | Delivery log for an endpoint, newest first (`?limit=`, max 200). Requires admin authentication. |
+| GET | `/api/admin/webhooks/pause-status` | Bounded view of pause state and reason per endpoint, paused first (`?limit=`, max 200). Requires admin authentication. |
+| GET | `/api/admin/webhooks/:id/deliveries` | Delivery history for an endpoint, newest first (`?limit=`, max 200). Returns 404 for an unknown endpoint. Requires admin authentication. |
 
 ### Outbound webhooks (#1581)
 
@@ -491,6 +519,59 @@ Event types: `market.created` and `market.resolved`. Each delivery is a `POST` w
 - `X-Boxmeout-Event-Type`: the event type.
 
 Endpoints must be `https` and resolve only to public addresses. Redirects are not followed. Failed deliveries are retried with exponential backoff (6 attempts in total) and then marked `Failed` in the delivery log.
+
+#### Dispatch concurrency (#1746)
+
+`WEBHOOK_DISPATCH_CONCURRENCY` (default `5`, range 1–100) caps the number of deliveries in flight at once across all endpoints. A slow receiver holds one slot until its request finishes or hits the 5-second timeout, so the cap limits how much of the worker a slow receiver can occupy. Retries keep their existing backoff schedule: a retry waits in the queue and does not hold a slot while it waits.
+
+#### Pausing an endpoint (#1748)
+
+Set `active: false` with an optional `pauseReason` (trimmed, at most 200 characters) to pause an endpoint. Re-enabling with `active: true` clears `pausedAt` and `pauseReason`.
+
+- **New events:** no delivery rows are created for a paused endpoint, so events emitted while it is paused are not sent to it later.
+- **Queued deliveries:** a delivery already queued when the endpoint is paused is not sent. When its job runs, it is marked `Failed` with `failureCategory: "endpoint_paused"` and `lastError: "endpoint is disabled"`. It is not retried, and no request is made. Re-enabling the endpoint does not resend those deliveries.
+
+`GET /api/admin/webhooks/pause-status?limit=50` returns one row per endpoint, paused endpoints first:
+
+```json
+{ "id": "…", "host": "receiver.example.com", "paused": true, "pausedAt": "…", "pauseReason": "receiver outage", "pendingDeliveries": 3 }
+```
+
+`pendingDeliveries` counts deliveries still `Pending`, meaning queued or waiting for a retry. The view never includes the signing secret or the full URL (only the host).
+
+#### Delivery history (#1745)
+
+`GET /api/admin/webhooks/:id/deliveries` returns only deliveries for that endpoint. Each row has `id`, `eventId`, `eventType`, `status`, `attempts`, `responseStatus`, `failureCategory`, `lastAttemptAt`, `createdAt` and `deliveredAt`. Payloads, response bodies, raw error text and signing secrets are not returned.
+
+`failureCategory` describes the most recent failed attempt, and is `null` after a successful delivery:
+
+| Value | Meaning |
+| ----- | ------- |
+| `url_rejected` | The endpoint URL failed the public-address check at send time. |
+| `endpoint_paused` | The endpoint was paused when the delivery ran. |
+| `timeout` | No response within 5 seconds. |
+| `network_error` | Connection or TLS failure. |
+| `http_error` | Non-2xx response; see `responseStatus`. |
+| `redirect_not_followed` | 3xx response. Redirects are never followed. |
+
+`lastAttemptAt` is the time of the most recent attempt. Earlier attempts are not kept as separate rows.
+
+#### Verifying a signature: byte-for-byte fixture (#1747)
+
+The values below are a fixed, non-secret test vector. The key is a documentation placeholder, not a credential, and must never be used for a real endpoint.
+
+| Field | Value |
+| ----- | ----- |
+| Test key (`secret`) | `boxmeout-docs-fixture-key-not-a-secret` |
+| Timestamp `t` | `1767225600` (`2026-01-01T00:00:00Z`) |
+| Body (128 bytes, UTF-8, no trailing newline) | `{"id":"market.created:fixture-1","type":"market.created","createdAt":"2026-01-01T00:00:00.000Z","data":{"marketId":"fixture-1"}}` |
+| `X-Boxmeout-Signature` | `t=1767225600,v1=29794680b5d9c4485f057e859127be74742952a21768162e02c716773f1d7ff6` |
+| `X-Boxmeout-Event-Id` | `market.created:fixture-1` |
+| `X-Boxmeout-Event-Type` | `market.created` |
+
+The signed string is the decimal timestamp, a `.` and the raw body bytes: `1767225600.{"id":"market.created:fixture-1",...}`. `v1` is the lowercase hex HMAC-SHA256 of that string using the endpoint secret.
+
+To verify byte-for-byte, read the raw request body before any JSON parsing or re-serialisation. Parsing and re-encoding can change whitespace, key order or escapes, which breaks the signature. Then compute the HMAC over `t`, `.` and those bytes, and compare it with `v1` using a constant-time comparison. Reject timestamps outside your tolerance window (the reference `verifyWebhookSignature` uses 300 seconds). Running this check against the fixture above should produce exactly the `v1` value shown.
 
 ## Docs
 
@@ -512,6 +593,58 @@ Read endpoints send `Cache-Control` headers (B-123, #1559).
 Responses also carry a weak `ETag`. Send it back in `If-None-Match` and the server answers
 `304 Not Modified` when the body has not changed. The market SSE stream
 (`GET /api/markets/:id/stream`) sets its own `Cache-Control: no-cache, no-transform`.
+
+## Live market stream
+
+`GET /api/markets/:id/stream` is a Server-Sent Events stream. Every frame follows this protocol.
+
+| Frame | When | Payload |
+|---|---|---|
+| `retry: 2000` | First line of every connection | Reconnect delay used by `EventSource`. |
+| `event: snapshot` | Always the first event, on every connection and reconnect | `{ marketId, epoch, seq, reconnect, lastEventId, market }`. `market` holds `id, status, outcome, poolA, poolB, totalPool, bettingEndsAt, resolvedAt` (pool amounts as decimal strings), or `null` for an unknown id. |
+| `event: pool` / `event: status` | Each indexed update after the snapshot | The update body, with `id: <epoch>:<seq>`. |
+| `event: shutdown` | The instance is shutting down | `{ reason: "shutdown", retryMs }`. The server then closes the stream. |
+| `: heartbeat` | Every 15 s | Comment; ignore it. |
+
+### Reconciling after a reconnect
+
+- `seq` increases by one for every update to the market, per instance. It can only be compared
+  with another `seq` from the same `epoch`. A restarted or different instance has a new epoch.
+- On reconnect, `EventSource` sends `Last-Event-ID` automatically. Clients that cannot set headers
+  may pass `?lastEventId=` instead. The server echoes it back in the snapshot (`reconnect: true`).
+- **Replace local state with `snapshot.market`.** Then apply the `pool` and `status` events that
+  follow it. Skip any event whose `seq` is less than or equal to `snapshot.seq` in the same epoch.
+  Updates that arrive while the snapshot loads are queued and sent after it, in order. Some of
+  them may already show in the snapshot. They carry absolute values, so applying them again is safe.
+- On an open connection, events arrive in `seq` order. A gap in `seq` means updates were
+  dropped, for example because the client fell too far behind. Reconnect to get a fresh snapshot.
+- After `shutdown`, or after any disconnect, reconnect. `EventSource` does this on its own after
+  `retry` ms.
+
+### Metrics
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `sse_connections` | none | Open streams on this instance. It is `0` once shutdown has closed them. |
+| `market_events_published_total` | `type` | Updates published on the local bus. |
+| `market_events_dropped_total` | `reason` = `subscriber_disconnected` \| `publish_failed` \| `local_limit` | Updates that did not reach a subscriber. |
+
+Labels never include wallet addresses or market ids.
+
+## Graceful shutdown
+
+On `SIGTERM` or `SIGINT` the API does the following, in this order:
+
+1. It marks itself unready. `GET /ready` answers `503 { status: "shutting_down" }`.
+2. It sends `shutdown` to every live market stream and closes them.
+3. It stops accepting connections. Requests that still arrive on kept-alive sockets get
+   `503 SHUTTING_DOWN` with `Connection: close`. In-flight requests get up to
+   `SHUTDOWN_DRAIN_TIMEOUT_MS` (default `5000`, capped at 80% of the total) to finish. Sockets
+   still busy at that point are destroyed. `http_in_flight_requests` tracks the in-flight count.
+4. It stops the background workers, then closes Prisma and Redis.
+
+The process exits with code 1 if the whole sequence takes longer than `SHUTDOWN_TIMEOUT_MS`
+(default `10000`). Set the orchestrator's termination grace period above that value.
 
 ## Keeping the spec in sync
 

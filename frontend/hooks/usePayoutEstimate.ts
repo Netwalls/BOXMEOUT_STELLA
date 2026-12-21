@@ -1,101 +1,42 @@
 "use client";
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { BetSide, fetchPayoutEstimate } from "@/lib/api";
 
-/** Pool split in basis points (1/100 of a percent). `a + b === 10000` always. */
-export interface PoolSplit {
-  aBps: number;
-  bBps: number;
-}
-
-export interface PoolShareEstimate {
-  /** False when pool data is missing or unreadable (show "unavailable", not "no bets"). */
-  available: boolean;
-  /** Current split, or null when both pools are empty (no bets yet). */
-  current: PoolSplit | null;
-  /**
-   * Estimated split once the selected stake is added to the chosen side, or
-   * null when there's no valid side/stake. This is an estimate: other bets
-   * may land before yours.
-   */
-  afterBet: PoolSplit | null;
-}
-
-export interface MarketPools {
-  poolA: bigint;
-  poolB: bigint;
-}
+// A quote is considered stale after this many milliseconds without a successful refresh.
+export const QUOTE_STALE_AFTER_MS = 30_000;
 
 export interface UsePayoutEstimateResult {
   estimate: bigint | null;
   isLoading: boolean;
-  /** Current vs. estimated post-bet pool split (#1690). */
-  poolShares: PoolShareEstimate;
-}
-
-const ZERO = BigInt(0);
-const BPS = BigInt(10_000);
-
-function split(a: bigint, b: bigint): PoolSplit | null {
-  const total = a + b;
-  if (total <= ZERO) return null;
-  // Integer division, then give B the remainder so the two always sum to 100%.
-  const aBps = Number((a * BPS) / total);
-  return { aBps, bBps: 10_000 - aBps };
-}
-
-/**
- * Pure calculation behind the pool-share preview. Negative or missing inputs
- * are treated as unavailable rather than producing NaN.
- */
-export function estimatePoolShares(
-  pools: MarketPools | null,
-  side: BetSide | null,
-  stake: bigint | null
-): PoolShareEstimate {
-  if (!pools || pools.poolA < ZERO || pools.poolB < ZERO) {
-    return { available: false, current: null, afterBet: null };
-  }
-  const current = split(pools.poolA, pools.poolB);
-  if (!side || stake === null || stake <= ZERO) return { available: true, current, afterBet: null };
-  const afterBet =
-    side === "FighterA"
-      ? split(pools.poolA + stake, pools.poolB)
-      : split(pools.poolA, pools.poolB + stake);
-  return { available: true, current, afterBet };
-}
-
-/** Formats basis points as a percentage with one decimal, e.g. 6250 → "62.5%". */
-export function formatBps(bps: number): string {
-  return `${(bps / 100).toFixed(1)}%`;
-}
-
-/** Synchronous pool-share preview for components that already hold the inputs. */
-export function usePoolShareEstimate(
-  pools: MarketPools | null,
-  side: BetSide | null,
-  stake: bigint | null
-): PoolShareEstimate {
-  const poolA = pools?.poolA;
-  const poolB = pools?.poolB;
-  return useMemo(
-    () =>
-      estimatePoolShares(
-        poolA === undefined || poolB === undefined ? null : { poolA, poolB },
-        side,
-        stake
-      ),
-    [poolA, poolB, side, stake]
-  );
+  /** ISO string of the most recent successful fetch, or null if no quote yet. */
+  quotedAt: string | null;
+  /** True when the last successful quote is older than QUOTE_STALE_AFTER_MS. */
+  isStale: boolean;
+  /** Error from the most recent failed fetch attempt, or null. */
+  error: Error | null;
+  /**
+   * Trigger an immediate refresh of the payout quote.
+   * Safe to call concurrently — a stale response from an older request cannot
+   * overwrite a newer one (guarded by a monotonic request counter).
+   */
+  refresh: () => void;
 }
 
 /**
  * Debounced hook (300ms) that calls the payout estimate API whenever
  * side or amount changes. Returns null while inputs are invalid or loading.
- * Used to show live payout previews in BetAmountInput.
  *
- * Pass `pools` to also get the current vs. post-bet pool split, computed
- * locally (no extra request).
+ * Extends the original hook with:
+ * - `quotedAt`  — timestamp of the last successful fetch.
+ * - `isStale`   — true when the quote is older than QUOTE_STALE_AFTER_MS.
+ * - `error`     — error from the last failed fetch (preserved until a
+ *                 successful fetch or until inputs clear).
+ * - `refresh`   — imperative handle for an immediate manual refresh.
+ *
+ * Race-condition safety: each fetch carries a monotonic sequence number.
+ * A response arriving for an older request (because a newer one has already
+ * started) is silently discarded, so a late network response can never
+ * overwrite a fresher quote.
  */
 export function usePayoutEstimate(
   market_id: string,
@@ -105,40 +46,94 @@ export function usePayoutEstimate(
 ): UsePayoutEstimateResult {
   const [estimate, setEstimate] = useState<bigint | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const timeoutRef = useRef<ReturnType<typeof setTimeout>>();
-  const poolShares = usePoolShareEstimate(pools, side, amount);
+  const [quotedAt, setQuotedAt] = useState<string | null>(null);
+  const [isStale, setIsStale] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
 
+  // Monotonic counter — increments on every new fetch attempt.
+  // A response is accepted only when its seq matches the latest seq.
+  const seqRef = useRef(0);
+  const debounceRef = useRef<ReturnType<typeof setTimeout>>();
+  const staleTimerRef = useRef<ReturnType<typeof setTimeout>>();
+
+  /** Core fetch logic shared by the debounced effect and the manual refresh. */
+  const doFetch = useCallback(
+    async (seq: number) => {
+      if (!side || !amount || amount === 0n) return;
+
+      setIsLoading(true);
+      try {
+        const result = await fetchPayoutEstimate(market_id, side, amount);
+        // Discard late responses from older requests
+        if (seq !== seqRef.current) return;
+        setEstimate(result);
+        setQuotedAt(new Date().toISOString());
+        setError(null);
+        setIsStale(false);
+
+        // Schedule the stale transition
+        if (staleTimerRef.current) clearTimeout(staleTimerRef.current);
+        staleTimerRef.current = setTimeout(() => {
+          setIsStale(true);
+        }, QUOTE_STALE_AFTER_MS);
+      } catch (err) {
+        if (seq !== seqRef.current) return;
+        setError(err instanceof Error ? err : new Error("Failed to fetch payout estimate"));
+        // Keep the last good estimate visible but mark stale on error too
+        setIsStale(true);
+      } finally {
+        if (seq === seqRef.current) {
+          setIsLoading(false);
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [market_id, side, amount]
+  );
+
+  /** Manual refresh — bypasses the 300ms debounce. */
+  const refresh = useCallback(() => {
+    if (!side || !amount || amount === 0n) return;
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    seqRef.current += 1;
+    const seq = seqRef.current;
+    setIsLoading(true);
+    void doFetch(seq);
+  }, [side, amount, doFetch]);
+
+  // Debounced auto-fetch whenever inputs change.
   useEffect(() => {
-    if (timeoutRef.current) {
-      clearTimeout(timeoutRef.current);
-    }
+    if (debounceRef.current) clearTimeout(debounceRef.current);
 
-    // Return early if inputs are invalid
     if (!side || !amount || amount === 0n) {
       setEstimate(null);
       setIsLoading(false);
+      setQuotedAt(null);
+      setIsStale(false);
+      setError(null);
+      if (staleTimerRef.current) clearTimeout(staleTimerRef.current);
       return;
     }
 
-    // Set debounce timeout
     setIsLoading(true);
-    timeoutRef.current = setTimeout(async () => {
-      try {
-        const result = await fetchPayoutEstimate(market_id, side, amount);
-        setEstimate(result);
-      } catch (error) {
-        setEstimate(null);
-      } finally {
-        setIsLoading(false);
-      }
+    seqRef.current += 1;
+    const seq = seqRef.current;
+
+    debounceRef.current = setTimeout(() => {
+      void doFetch(seq);
     }, 300);
 
     return () => {
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
+      if (debounceRef.current) clearTimeout(debounceRef.current);
     };
-  }, [market_id, side, amount]);
+  }, [market_id, side, amount, doFetch]);
 
-  return { estimate, isLoading, poolShares };
+  // Clean up stale timer on unmount.
+  useEffect(() => {
+    return () => {
+      if (staleTimerRef.current) clearTimeout(staleTimerRef.current);
+    };
+  }, []);
+
+  return { estimate, isLoading, quotedAt, isStale, error, refresh };
 }

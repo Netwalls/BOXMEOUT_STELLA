@@ -10,8 +10,12 @@ export const COPY_FEEDBACK_MS = 2000;
 type CopyState = "idle" | "copied" | "failed";
 
 export interface CopyButtonProps {
-  /** Text written to the clipboard when the button is pressed. */
-  value: string;
+  /**
+   * Text written to the clipboard when the button is pressed. Pass a function
+   * to build the value at click time, e.g. a URL that needs `window.location`,
+   * which is unavailable during server rendering.
+   */
+  value: string | (() => string);
   /** Accessible name in the idle state. */
   label: string;
   /** Accessible name while the copied confirmation is shown. */
@@ -25,6 +29,8 @@ export interface CopyButtonProps {
   className?: string;
   /** Optional visible text rendered after the icon. */
   children?: ReactNode;
+  /** Stable DOM id for the button, e.g. to tie it to a specific list row. */
+  id?: string;
 }
 
 /**
@@ -42,6 +48,7 @@ export function CopyButton({
   onResult,
   className,
   children,
+  id,
 }: CopyButtonProps): JSX.Element {
   const [state, setState] = useState<CopyState>("idle");
   const resetTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -49,7 +56,7 @@ export function CopyButton({
   useEffect(() => () => clearTimeout(resetTimer.current), []);
 
   const handleClick = async () => {
-    const copied = await copyToClipboard(value);
+    const copied = await copyToClipboard(typeof value === "function" ? value() : value);
     setState(copied ? "copied" : "failed");
     onResult?.(copied);
     clearTimeout(resetTimer.current);
@@ -63,6 +70,7 @@ export function CopyButton({
   return (
     <>
       <button
+        id={id}
         type="button"
         onClick={handleClick}
         aria-label={isCopied ? copiedLabel : label}

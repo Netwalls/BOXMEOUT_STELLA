@@ -1,7 +1,21 @@
-"use client";
+'use client';
+import { useEffect, useId, useState } from 'react';
+import { isValidStellarPublicKey } from '@/lib/strkey';
+
+// ─── Validation constants ─────────────────────────────────────────────────────
+// These are the single source of truth for both validation and the character
+// count display, so the UI limits always match the validation rules.
+
+export const FIGHTER_NAME_MAX = 60;
+export const FIGHTER_NAME_MIN = 2;
+export const DESCRIPTION_MAX = 280;
+
+// ─── Storage ──────────────────────────────────────────────────────────────────
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { isValidStellarPublicKey } from "@/lib/strkey";
+
+// ─── Types ───────────────────────────────────────────────────────────────────
 
 export interface CreateMarketFormData {
   fighterAName: string;
@@ -15,170 +29,197 @@ export interface CreateMarketFormData {
   scheduledAt: string;
   bettingEndsAt: string;
   oracleAddress: string;
+  description?: string;
 }
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/**
+ * Counts characters using the same Unicode code-point semantics as form
+ * validation — each code point counts as one character regardless of its
+ * UTF-16 encoding, so emoji and CJK characters are treated consistently.
+ */
+export function countChars(value: string): number {
+  return [...value].length;
+}
+
+/**
+ * Converts a datetime-local string (e.g. "2026-12-01T15:30") to an ISO UTC
+ * string for display. Returns null when the input is empty or not a valid date.
+ */
+export function formatUtcPreview(value: string): string | null {
+  if (!value) return null;
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return null;
+  return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+// ─── Sub-component: CharCount ─────────────────────────────────────────────────
+
+interface CharCountProps {
+  /** Current character count. */
+  current: number;
+  /** Maximum allowed characters. */
+  max: number;
+  /** id used as the aria-describedby target on the associated input. */
+  id: string;
+}
+
+/**
+ * Accessible live character count indicator.
+ * Rendered as `aria-live="polite"` so screen readers announce changes without
+ * interrupting other output. Turns amber at 90 % capacity, red when at or over
+ * the limit.
+ */
+function CharCount({ current, max, id }: CharCountProps): JSX.Element {
+  const remaining = max - current;
+  const pct = current / max;
+  const colorClass =
+    current > max
+      ? 'text-red-400'
+      : pct >= 0.9
+      ? 'text-amber-400'
+      : 'text-gray-500';
+
+  return (
+    <span
+      id={id}
+      aria-live="polite"
+      aria-atomic="true"
+      className={`text-xs tabular-nums ${colorClass}`}
+    >
+      {current}/{max}
+      {remaining < 0 && (
+        <span className="sr-only"> — {Math.abs(remaining)} characters over the limit</span>
+      )}
+    </span>
+  );
+}
+
+// ─── Component ───────────────────────────────────────────────────────────────
 
 export interface CreateMarketFormProps {
-  /**
-   * Called with the reviewed data once the user confirms the summary; this is
-   * what opens the wallet. Resolve `false` to report a failure that was
-   * already surfaced (e.g. a toast): the draft and review are then kept.
-   */
-  onSubmit: (formData: CreateMarketFormData) => Promise<void | boolean>;
-  /**
-   * Scopes the saved draft, typically to the connected wallet address. When
-   * it changes (account switch) the draft for the new key is loaded, and a
-   * conflict prompt appears if the form has unsaved edits.
-   */
-  draftKey?: string | null;
+  onSubmit?: (data: CreateMarketFormData) => Promise<void> | void;
 }
 
-interface FormErrors {
-  fighterAName?: string;
-  fighterARecord?: string;
-  fighterANationality?: string;
-  fighterAWeightClass?: string;
-  fighterBName?: string;
-  fighterBRecord?: string;
-  fighterBNationality?: string;
-  fighterBWeightClass?: string;
-  scheduledAt?: string;
-  bettingEndsAt?: string;
-  oracleAddress?: string;
-}
+export const CreateMarketForm = ({ onSubmit }: CreateMarketFormProps = {}) => {
+  // ── Draft persistence (Issue #1526) ──────────────────────────────────────
+  const [showRestore, setShowRestore] = useState(false);
 
-const INITIAL: CreateMarketFormData = {
-  fighterAName: "",
-  fighterARecord: "",
-  fighterANationality: "",
-  fighterAWeightClass: "",
-  fighterBName: "",
-  fighterBRecord: "",
-  fighterBNationality: "",
-  fighterBWeightClass: "",
-  scheduledAt: "",
-  bettingEndsAt: "",
-  oracleAddress: "",
-};
+  // ── Fighter A ────────────────────────────────────────────────────────────
+  const [fighterAName, setFighterAName] = useState('');
+  const [fighterARecord, setFighterARecord] = useState('');
+  const [fighterANationality, setFighterANationality] = useState('');
+  const [fighterAWeightClass, setFighterAWeightClass] = useState('');
 
-const FIELDS = Object.keys(INITIAL) as (keyof CreateMarketFormData)[];
+  // ── Fighter B ────────────────────────────────────────────────────────────
+  const [fighterBName, setFighterBName] = useState('');
+  const [fighterBRecord, setFighterBRecord] = useState('');
+  const [fighterBNationality, setFighterBNationality] = useState('');
+  const [fighterBWeightClass, setFighterBWeightClass] = useState('');
 
-/** Markets are staked in the network's native asset. */
-export const MARKET_TOKEN_LABEL = "XLM (Stellar Lumens)";
+  // ── Dates & oracle ───────────────────────────────────────────────────────
+  const [scheduledAt, setScheduledAt] = useState('');
+  const [bettingEndsAt, setBettingEndsAt] = useState('');
+  const [oracleAddress, setOracleAddress] = useState('');
+  const [description, setDescription] = useState('');
 
-// ─── Draft persistence (#1526, #1697) ─────────────────────────────────────────
+  // ── IDs for aria-describedby linkage ─────────────────────────────────────
+  const baseId = useId();
+  const aNameCountId = `${baseId}-a-name-count`;
+  const bNameCountId = `${baseId}-b-name-count`;
+  const descCountId = `${baseId}-desc-count`;
+  const aNameErrorId = `${baseId}-a-name-error`;
+  const bNameErrorId = `${baseId}-b-name-error`;
+  const descErrorId = `${baseId}-desc-error`;
+  const oracleErrorId = `${baseId}-oracle-error`;
+  const scheduledErrorId = `${baseId}-scheduled-error`;
+  const bettingErrorId = `${baseId}-betting-error`;
 
-export const DRAFT_STORAGE_PREFIX = "createMarketDraft";
-const DRAFT_SAVE_DEBOUNCE_MS = 1000;
+  // ── Character counts ──────────────────────────────────────────────────────
+  const aNameLen = countChars(fighterAName);
+  const bNameLen = countChars(fighterBName);
+  const descLen = countChars(description);
 
-export function draftStorageKey(draftKey?: string | null): string {
-  return draftKey ? `${DRAFT_STORAGE_PREFIX}:${draftKey}` : DRAFT_STORAGE_PREFIX;
-}
-
-function sameData(a: CreateMarketFormData, b: CreateMarketFormData): boolean {
-  return FIELDS.every((k) => a[k] === b[k]);
-}
-
-function isBlank(d: CreateMarketFormData): boolean {
-  return FIELDS.every((k) => d[k].trim() === "");
-}
-
-/** Reads a saved draft, keeping only known string fields. Null if none/invalid/blank. */
-export function readDraft(storageKey: string): CreateMarketFormData | null {
-  try {
-    const raw = sessionStorage.getItem(storageKey);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return null;
-    const source = parsed as Record<string, unknown>;
-    const draft = { ...INITIAL };
-    for (const k of FIELDS) {
-      if (typeof source[k] === "string") draft[k] = source[k] as string;
-    }
-    return isBlank(draft) ? null : draft;
-  } catch {
-    return null; // private mode, quota, or corrupt JSON
-  }
-}
-
-function writeDraft(storageKey: string, data: CreateMarketFormData): void {
-  try {
-    if (isBlank(data)) sessionStorage.removeItem(storageKey);
-    else sessionStorage.setItem(storageKey, JSON.stringify(data));
-  } catch {
-    // best effort
-  }
-}
-
-function removeDraft(storageKey: string): void {
-  try {
-    sessionStorage.removeItem(storageKey);
-  } catch {
-    // best effort
-  }
-}
-
-// ─── Validation ───────────────────────────────────────────────────────────────
-
-export function formatUtcPreview(datetimeLocalStr: string): string | null {
-  if (!datetimeLocalStr) return null;
-  const d = new Date(datetimeLocalStr);
-  if (isNaN(d.getTime())) return null;
-  return d.toISOString().replace(".000", "");
-}
-
-function formatLocal(datetimeLocalStr: string): string {
-  const d = new Date(datetimeLocalStr);
-  if (isNaN(d.getTime())) return datetimeLocalStr;
-  return d.toLocaleString(undefined, { dateStyle: "full", timeStyle: "short" });
-}
-
-function validate(data: CreateMarketFormData): FormErrors {
-  const errors: FormErrors = {};
-
-  if (!data.fighterAName.trim()) errors.fighterAName = "Required";
-  else if (data.fighterAName.trim().length < 2) errors.fighterAName = "At least 2 characters";
-
-  if (!data.fighterARecord.trim()) errors.fighterARecord = "Required";
-
-  if (!data.fighterANationality.trim()) errors.fighterANationality = "Required";
-
-  if (!data.fighterAWeightClass.trim()) errors.fighterAWeightClass = "Required";
-
-  if (!data.fighterBName.trim()) errors.fighterBName = "Required";
-  else if (data.fighterBName.trim().length < 2) errors.fighterBName = "At least 2 characters";
-
-  if (!data.fighterBRecord.trim()) errors.fighterBRecord = "Required";
-
-  if (!data.fighterBNationality.trim()) errors.fighterBNationality = "Required";
-
-  if (!data.fighterBWeightClass.trim()) errors.fighterBWeightClass = "Required";
-
+  // ── Validation ───────────────────────────────────────────────────────────
   const now = new Date();
 
-  if (!data.scheduledAt) {
-    errors.scheduledAt = "Required";
-  } else {
-    const scheduledTime = new Date(data.scheduledAt);
-    if (isNaN(scheduledTime.getTime())) {
-      errors.scheduledAt = "Invalid date format";
-    } else if (scheduledTime <= now) {
-      errors.scheduledAt = "Must be in the future";
-    }
-  }
+  const aNameError =
+    fighterAName.length > 0 && (aNameLen < FIGHTER_NAME_MIN || aNameLen > FIGHTER_NAME_MAX)
+      ? `Name must be between ${FIGHTER_NAME_MIN} and ${FIGHTER_NAME_MAX} characters`
+      : null;
+  const bNameError =
+    fighterBName.length > 0 && (bNameLen < FIGHTER_NAME_MIN || bNameLen > FIGHTER_NAME_MAX)
+      ? `Name must be between ${FIGHTER_NAME_MIN} and ${FIGHTER_NAME_MAX} characters`
+      : null;
+  const descError =
+    description.length > 0 && descLen > DESCRIPTION_MAX
+      ? `Description must be ${DESCRIPTION_MAX} characters or fewer`
+      : null;
 
-  if (!data.bettingEndsAt) {
-    errors.bettingEndsAt = "Required";
-  } else {
-    const lockTime = new Date(data.bettingEndsAt);
-    if (isNaN(lockTime.getTime())) {
-      errors.bettingEndsAt = "Invalid date format";
-    } else if (lockTime <= now) {
-      errors.bettingEndsAt = "Must be in the future";
-    } else if (data.scheduledAt) {
-      const scheduledTime = new Date(data.scheduledAt);
-      if (!isNaN(scheduledTime.getTime()) && scheduledTime <= lockTime) {
-        errors.bettingEndsAt = "Must be before fight time";
-      }
+  const scheduledDate = scheduledAt ? new Date(scheduledAt) : null;
+  const scheduledError =
+    scheduledAt && scheduledDate
+      ? scheduledDate <= now
+        ? 'Must be in the future'
+        : null
+      : null;
+
+  const bettingDate = bettingEndsAt ? new Date(bettingEndsAt) : null;
+  const bettingError =
+    bettingEndsAt && bettingDate
+      ? bettingDate <= now
+        ? 'Must be in the future'
+        : scheduledDate && bettingDate >= scheduledDate
+        ? 'Must be before fight time'
+        : null
+      : null;
+
+  const oracleError =
+    oracleAddress.length > 0 && !isValidStellarPublicKey(oracleAddress)
+      ? 'Must be a valid G... Stellar address'
+      : null;
+
+  const isFormValid =
+    aNameLen >= FIGHTER_NAME_MIN &&
+    aNameLen <= FIGHTER_NAME_MAX &&
+    fighterARecord.trim().length > 0 &&
+    fighterANationality.trim().length > 0 &&
+    fighterAWeightClass.trim().length > 0 &&
+    bNameLen >= FIGHTER_NAME_MIN &&
+    bNameLen <= FIGHTER_NAME_MAX &&
+    fighterBRecord.trim().length > 0 &&
+    fighterBNationality.trim().length > 0 &&
+    fighterBWeightClass.trim().length > 0 &&
+    !!scheduledAt &&
+    !scheduledError &&
+    !!bettingEndsAt &&
+    !bettingError &&
+    isValidStellarPublicKey(oracleAddress) &&
+    (description.length === 0 || descLen <= DESCRIPTION_MAX);
+
+  // ── Draft persistence ─────────────────────────────────────────────────────
+  const formData: CreateMarketFormData = {
+    fighterAName,
+    fighterARecord,
+    fighterANationality,
+    fighterAWeightClass,
+    fighterBName,
+    fighterBRecord,
+    fighterBNationality,
+    fighterBWeightClass,
+    scheduledAt,
+    bettingEndsAt,
+    oracleAddress,
+    description,
+  };
+
+  useEffect(() => {
+    try {
+      const saved = sessionStorage.getItem(STORAGE_KEY);
+      if (saved) setShowRestore(true);
+    } catch {
+      // Private mode / quota errors — harmless
     }
   }
 
@@ -289,447 +330,346 @@ export function CreateMarketForm({ onSubmit, draftKey = null }: CreateMarketForm
     document.getElementById("fighterAName")?.focus();
   }, []);
 
-  // Look for a saved draft on mount and whenever the draft scope changes.
   useEffect(() => {
-    const saved = readDraft(storageKey);
-    if (!saved || sameData(saved, formDataRef.current)) {
-      setPendingDraft(null);
-      return;
-    }
-    // Unsaved edits on screen → ask which to keep; otherwise just offer it.
-    setPendingDraft({ data: saved, kind: dirtyRef.current ? "conflict" : "offer" });
-  }, [storageKey]);
-
-  // A conflict interrupts review: return to the editable form.
-  useEffect(() => {
-    if (pendingDraft?.kind !== "conflict") return;
-    setStep("edit");
-    returnFocusRef.current = document.activeElement as HTMLElement | null;
-    keepButtonRef.current?.focus();
-  }, [pendingDraft]);
-
-  // Autosave user edits (debounced). Paused while a draft decision is
-  // pending so the saved draft is never overwritten before the user chooses.
-  useEffect(() => {
-    if (!dirty || pendingDraft) return;
-    const timer = setTimeout(() => writeDraft(storageKey, formData), DRAFT_SAVE_DEBOUNCE_MS);
+    const timer = setTimeout(() => {
+      try {
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(formData));
+      } catch {
+        // Ignore storage errors
+      }
+    }, 1000);
     return () => clearTimeout(timer);
-  }, [formData, dirty, pendingDraft, storageKey]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    fighterAName, fighterARecord, fighterANationality, fighterAWeightClass,
+    fighterBName, fighterBRecord, fighterBNationality, fighterBWeightClass,
+    scheduledAt, bettingEndsAt, oracleAddress, description,
+  ]);
 
-  // #1698 — any change after a review invalidates it.
-  useEffect(() => {
-    if (reviewed && !sameData(formData, reviewed)) {
-      setReviewed(null);
-      setReviewInvalidated(true);
-    }
-  }, [formData, reviewed]);
-
-  // Move focus to the summary when it opens.
-  useEffect(() => {
-    if (step === "review") reviewHeadingRef.current?.focus();
-  }, [step]);
-
-  function set<K extends keyof CreateMarketFormData>(key: K, value: CreateMarketFormData[K]) {
-    setFormData((prev) => ({ ...prev, [key]: value }));
-    setTouched((prev) => ({ ...prev, [key]: true }));
-    setDirty(true);
-    setNotice(null);
-  }
-
-  function loadData(data: CreateMarketFormData) {
-    setFormData(data);
-    setTouched(Object.fromEntries(FIELDS.filter((k) => data[k]).map((k) => [k, true])));
-    setDirty(false);
-  }
-
-  // ── Draft choices ──
-
-  function restoreSavedDraft() {
-    if (!pendingDraft) return;
-    const chosen = pendingDraft.data;
-    loadData(chosen);
-    writeDraft(storageKey, chosen); // stays saved; nothing is discarded but the screen edits
-    setPendingDraft(null);
-    setNotice("Saved draft restored.");
-    // Wait for the inputs to show the restored values.
-    setTimeout(focusFirstField, 0);
-  }
-
-  function keepCurrentEdits() {
-    const current = formDataRef.current;
-    writeDraft(storageKey, current); // the kept edits become the saved draft now
-    setPendingDraft(null);
-    setNotice("Kept your current edits.");
-    const back = returnFocusRef.current;
-    returnFocusRef.current = null;
-    setTimeout(() => {
-      if (back && document.contains(back)) back.focus();
-      else focusFirstField();
-    }, 0);
-  }
-
-  function discardSavedDraft() {
-    removeDraft(storageKey);
-    setPendingDraft(null);
-  }
-
-  // ── Review & submit ──
-
-  function handleReview(event: React.FormEvent) {
-    event.preventDefault();
-    if (!isValid || pendingDraft?.kind === "conflict") return;
-    setReviewed({ ...formData });
-    setReviewInvalidated(false);
-    setNotice(null);
-    setStep("review");
-  }
-
-  function handleEdit() {
-    setStep("edit");
-    setTimeout(focusFirstField, 0);
-  }
-
-  async function handleConfirm() {
-    if (!reviewed || !sameData(reviewed, formData)) {
-      setStep("edit");
-      return;
-    }
-    // Times may have passed while the summary was open.
-    if (hasErrors(validate(reviewed))) {
-      setReviewed(null);
-      setReviewInvalidated(true);
-      setTouched(Object.fromEntries(FIELDS.map((k) => [k, true])));
-      setStep("edit");
-      setNotice("Some details are no longer valid. Fix them and review again.");
-      return;
-    }
-    setSubmitting(true);
+  const handleRestore = () => {
     try {
-      const result = await onSubmit(reviewed);
-      if (result !== false) removeDraft(storageKey);
-    } finally {
-      setSubmitting(false);
+      const saved = sessionStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const d: Partial<CreateMarketFormData> = JSON.parse(saved);
+        if (d.fighterAName !== undefined) setFighterAName(d.fighterAName);
+        if (d.fighterARecord !== undefined) setFighterARecord(d.fighterARecord);
+        if (d.fighterANationality !== undefined) setFighterANationality(d.fighterANationality);
+        if (d.fighterAWeightClass !== undefined) setFighterAWeightClass(d.fighterAWeightClass);
+        if (d.fighterBName !== undefined) setFighterBName(d.fighterBName);
+        if (d.fighterBRecord !== undefined) setFighterBRecord(d.fighterBRecord);
+        if (d.fighterBNationality !== undefined) setFighterBNationality(d.fighterBNationality);
+        if (d.fighterBWeightClass !== undefined) setFighterBWeightClass(d.fighterBWeightClass);
+        if (d.scheduledAt !== undefined) setScheduledAt(d.scheduledAt);
+        if (d.bettingEndsAt !== undefined) setBettingEndsAt(d.bettingEndsAt);
+        if (d.oracleAddress !== undefined) setOracleAddress(d.oracleAddress);
+        if (d.description !== undefined) setDescription(d.description ?? '');
+      }
+    } catch {
+      // Ignore parse errors
     }
-  }
+  };
 
-  /** Escape keeps the current edits (the non-destructive choice). */
-  function onConflictKeyDown(e: React.KeyboardEvent) {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      keepCurrentEdits();
+  const handleDiscard = () => {
+    try {
+      sessionStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore
     }
-  }
+    setShowRestore(false);
+  };
 
-  // ── Render ──
+  const handleSubmit = async () => {
+    if (!isFormValid || !onSubmit) return;
+    await onSubmit(formData);
+    try {
+      sessionStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+  };
 
-  const draftPrompt = pendingDraft ? (
-    pendingDraft.kind === "conflict" ? (
-      <div
-        role="alertdialog"
-        aria-modal="false"
-        aria-labelledby={conflictTitleId}
-        aria-describedby={conflictDescId}
-        className="rounded-lg border border-yellow-700 bg-yellow-900/20 p-4 space-y-3"
-        data-testid="draft-conflict"
-      >
-        <h2 id={conflictTitleId} className="text-sm font-semibold text-yellow-200">
-          A saved draft is available
-        </h2>
-        <p id={conflictDescId} className="text-sm text-yellow-100/90">
-          You have unsaved edits ({fightLabel(formData)}), and a saved draft was found (
-          {fightLabel(pendingDraft.data)}). Choose which one to keep; the other will be replaced.
-        </p>
-        <div className="flex flex-wrap gap-2">
-          <button
-            ref={keepButtonRef}
-            type="button"
-            onClick={keepCurrentEdits}
-            onKeyDown={onConflictKeyDown}
-            className={btnPrimary}
-          >
-            Keep current edits
-          </button>
-          <button
-            type="button"
-            onClick={restoreSavedDraft}
-            onKeyDown={onConflictKeyDown}
-            className={btnSecondary}
-          >
-            Restore saved draft
-          </button>
-        </div>
-      </div>
-    ) : (
-      <div
-        role="region"
-        aria-label="Saved draft"
-        className="rounded-lg border border-gray-600 bg-gray-900 p-3 flex flex-wrap items-center justify-between gap-2"
-        data-testid="draft-offer"
-      >
-        <p className="text-sm text-gray-300">
-          You have a saved draft ({fightLabel(pendingDraft.data)}).
-        </p>
-        <div className="flex gap-2">
-          <button type="button" onClick={restoreSavedDraft} className={btnPrimary}>
-            Restore saved draft
-          </button>
-          <button type="button" onClick={discardSavedDraft} className={btnSecondary}>
-            Discard
-          </button>
-        </div>
-      </div>
-    )
-  ) : null;
+  const utcPreviewScheduled = formatUtcPreview(scheduledAt);
+  const utcPreviewBetting = formatUtcPreview(bettingEndsAt);
 
-  if (step === "review" && reviewed) {
-    const rows: [string, React.ReactNode][] = [
-      [
-        "Fighter A",
-        `${reviewed.fighterAName.trim()} (${reviewed.fighterARecord.trim()}, ${reviewed.fighterANationality.trim()}, ${reviewed.fighterAWeightClass.trim()})`,
-      ],
-      [
-        "Fighter B",
-        `${reviewed.fighterBName.trim()} (${reviewed.fighterBRecord.trim()}, ${reviewed.fighterBNationality.trim()}, ${reviewed.fighterBWeightClass.trim()})`,
-      ],
-      ["Token", MARKET_TOKEN_LABEL],
-      [
-        "Oracle",
-        <span key="oracle" className="font-mono break-all">
-          {reviewed.oracleAddress.trim()}
-        </span>,
-      ],
-      [
-        "Fight date / time",
-        <span key="fight">
-          {formatLocal(reviewed.scheduledAt)}
-          <span className="block font-mono text-xs text-gray-400">
-            UTC {formatUtcPreview(reviewed.scheduledAt)}
-          </span>
-        </span>,
-      ],
-      [
-        "Betting closes",
-        <span key="close">
-          {formatLocal(reviewed.bettingEndsAt)}
-          <span className="block font-mono text-xs text-gray-400">
-            UTC {formatUtcPreview(reviewed.bettingEndsAt)}
-          </span>
-        </span>,
-      ],
-    ];
-
-    return (
-      <section
-        aria-labelledby="create-market-review-heading"
-        className="space-y-5 rounded-xl border border-gray-700 bg-gray-800 p-6 shadow-sm"
-        data-testid="market-review"
-      >
-        {draftPrompt}
-        <div>
-          <h2
-            id="create-market-review-heading"
-            ref={reviewHeadingRef}
-            tabIndex={-1}
-            className="text-base font-semibold text-white focus:outline-none"
-          >
-            Review your market
-          </h2>
-          <p className="text-sm text-gray-400">
-            Check these details. Your wallet opens to sign only after you confirm.
-          </p>
-        </div>
-        <dl className="divide-y divide-gray-700 text-sm">
-          {rows.map(([label, value]) => (
-            <div key={label} className="grid grid-cols-1 gap-1 py-2 sm:grid-cols-3">
-              <dt className="text-gray-400">{label}</dt>
-              <dd className="text-white sm:col-span-2">{value}</dd>
-            </div>
-          ))}
-        </dl>
-        <div className="flex flex-wrap gap-2">
-          <button type="button" onClick={handleEdit} disabled={submitting} className={btnSecondary}>
-            Edit
-          </button>
-          <button
-            type="button"
-            onClick={handleConfirm}
-            disabled={submitting}
-            className={`${btnPrimary} flex-1`}
-          >
-            {submitting ? "Creating Market…" : "Create Market"}
-          </button>
-        </div>
-      </section>
-    );
-  }
+  const inputClass =
+    'w-full bg-gray-700 text-white rounded-lg px-3 h-10 border border-gray-600 ' +
+    'focus:border-amber-400 focus-visible:outline-none focus-visible:ring-2 ' +
+    'focus-visible:ring-amber-400 focus-visible:ring-offset-2 ' +
+    'focus-visible:ring-offset-gray-900 placeholder:text-gray-500';
 
   return (
     <form
-      onSubmit={handleReview}
-      className="space-y-6 rounded-xl border border-gray-700 bg-gray-800 p-6 shadow-sm"
+      onSubmit={(e) => { e.preventDefault(); void handleSubmit(); }}
+      className="space-y-6"
+      noValidate
     >
-      {draftPrompt}
+      {/* Draft restore banner */}
+      {showRestore && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 flex items-center gap-3">
+          <span className="text-sm text-amber-300 flex-1">You have a saved draft.</span>
+          <button type="button" onClick={handleRestore} className="text-sm font-medium text-amber-400 hover:text-amber-300">
+            Restore
+          </button>
+          <button type="button" onClick={handleDiscard} className="text-sm text-gray-400 hover:text-gray-200">
+            Discard
+          </button>
+        </div>
+      )}
 
-      <p role="status" aria-live="polite" className="text-xs text-gray-400 empty:hidden">
-        {notice ?? (reviewInvalidated ? "Details changed since your review. Review them again before creating." : "")}
-      </p>
+      {/* ── Fighter A ─────────────────────────────────────────────────────── */}
+      <fieldset className="space-y-3">
+        <legend className="text-sm font-semibold text-gray-300">Fighter A</legend>
 
-      {/* Fighter A */}
-      <fieldset>
-        <legend className="text-base font-semibold text-white mb-3">Fighter A</legend>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <Label htmlFor="fighterAName">Name</Label>
-            <Field
-              id="fighterAName"
-              value={formData.fighterAName}
-              error={touched.fighterAName ? errors.fighterAName : undefined}
-              placeholder="e.g. Muhammad Ali"
-              onChange={(v) => set("fighterAName", v)}
-            />
+        <div>
+          <div className="flex items-baseline justify-between mb-1">
+            <label htmlFor={`${baseId}-a-name`} className="block text-sm text-gray-400">
+              Name
+            </label>
+            <CharCount current={aNameLen} max={FIGHTER_NAME_MAX} id={aNameCountId} />
           </div>
+          <input
+            id={`${baseId}-a-name`}
+            type="text"
+            value={fighterAName}
+            onChange={(e) => setFighterAName(e.target.value)}
+            maxLength={FIGHTER_NAME_MAX + 20} // allow over-typing so the error is visible
+            placeholder="Muhammad Ali"
+            className={inputClass}
+            aria-describedby={[aNameCountId, aNameError ? aNameErrorId : ''].filter(Boolean).join(' ') || undefined}
+            aria-invalid={aNameError ? true : undefined}
+          />
+          {aNameError && (
+            <p id={aNameErrorId} role="alert" className="mt-1 text-xs text-red-400">
+              {aNameError}
+            </p>
+          )}
+        </div>
+
+        <div>
+          <label htmlFor={`${baseId}-a-record`} className="block text-sm text-gray-400 mb-1">
+            Record
+          </label>
+          <input
+            id={`${baseId}-a-record`}
+            type="text"
+            value={fighterARecord}
+            onChange={(e) => setFighterARecord(e.target.value)}
+            placeholder="e.g. 56-5"
+            className={inputClass}
+          />
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
           <div>
-            <Label htmlFor="fighterARecord">Record</Label>
-            <Field
-              id="fighterARecord"
-              value={formData.fighterARecord}
-              error={touched.fighterARecord ? errors.fighterARecord : undefined}
-              placeholder="e.g. 56-5"
-              onChange={(v) => set("fighterARecord", v)}
-            />
-          </div>
-          <div>
-            <Label htmlFor="fighterANationality">Nationality</Label>
-            <Field
-              id="fighterANationality"
-              value={formData.fighterANationality}
-              error={touched.fighterANationality ? errors.fighterANationality : undefined}
+            <label htmlFor={`${baseId}-a-nationality`} className="block text-sm text-gray-400 mb-1">
+              Nationality
+            </label>
+            <input
+              id={`${baseId}-a-nationality`}
+              type="text"
+              value={fighterANationality}
+              onChange={(e) => setFighterANationality(e.target.value)}
               placeholder="e.g. USA"
-              onChange={(v) => set("fighterANationality", v)}
+              className={inputClass}
             />
           </div>
           <div>
-            <Label htmlFor="fighterAWeightClass">Weight Class</Label>
-            <Field
-              id="fighterAWeightClass"
-              value={formData.fighterAWeightClass}
-              error={touched.fighterAWeightClass ? errors.fighterAWeightClass : undefined}
+            <label htmlFor={`${baseId}-a-weight`} className="block text-sm text-gray-400 mb-1">
+              Weight Class
+            </label>
+            <input
+              id={`${baseId}-a-weight`}
+              type="text"
+              value={fighterAWeightClass}
+              onChange={(e) => setFighterAWeightClass(e.target.value)}
               placeholder="e.g. Heavyweight"
-              onChange={(v) => set("fighterAWeightClass", v)}
+              className={inputClass}
             />
           </div>
         </div>
       </fieldset>
 
-      {/* Fighter B */}
-      <fieldset>
-        <legend className="text-base font-semibold text-white mb-3">Fighter B</legend>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <Label htmlFor="fighterBName">Name</Label>
-            <Field
-              id="fighterBName"
-              value={formData.fighterBName}
-              error={touched.fighterBName ? errors.fighterBName : undefined}
-              placeholder="e.g. Joe Frazier"
-              onChange={(v) => set("fighterBName", v)}
-            />
+      {/* ── Fighter B ─────────────────────────────────────────────────────── */}
+      <fieldset className="space-y-3">
+        <legend className="text-sm font-semibold text-gray-300">Fighter B</legend>
+
+        <div>
+          <div className="flex items-baseline justify-between mb-1">
+            <label htmlFor={`${baseId}-b-name`} className="block text-sm text-gray-400">
+              Name
+            </label>
+            <CharCount current={bNameLen} max={FIGHTER_NAME_MAX} id={bNameCountId} />
           </div>
+          <input
+            id={`${baseId}-b-name`}
+            type="text"
+            value={fighterBName}
+            onChange={(e) => setFighterBName(e.target.value)}
+            maxLength={FIGHTER_NAME_MAX + 20}
+            placeholder="Joe Frazier"
+            className={inputClass}
+            aria-describedby={[bNameCountId, bNameError ? bNameErrorId : ''].filter(Boolean).join(' ') || undefined}
+            aria-invalid={bNameError ? true : undefined}
+          />
+          {bNameError && (
+            <p id={bNameErrorId} role="alert" className="mt-1 text-xs text-red-400">
+              {bNameError}
+            </p>
+          )}
+        </div>
+
+        <div>
+          <label htmlFor={`${baseId}-b-record`} className="block text-sm text-gray-400 mb-1">
+            Record
+          </label>
+          <input
+            id={`${baseId}-b-record`}
+            type="text"
+            value={fighterBRecord}
+            onChange={(e) => setFighterBRecord(e.target.value)}
+            placeholder="e.g. 32-4"
+            className={inputClass}
+          />
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
           <div>
-            <Label htmlFor="fighterBRecord">Record</Label>
-            <Field
-              id="fighterBRecord"
-              value={formData.fighterBRecord}
-              error={touched.fighterBRecord ? errors.fighterBRecord : undefined}
-              placeholder="e.g. 32-4"
-              onChange={(v) => set("fighterBRecord", v)}
-            />
-          </div>
-          <div>
-            <Label htmlFor="fighterBNationality">Nationality</Label>
-            <Field
-              id="fighterBNationality"
-              value={formData.fighterBNationality}
-              error={touched.fighterBNationality ? errors.fighterBNationality : undefined}
+            <label htmlFor={`${baseId}-b-nationality`} className="block text-sm text-gray-400 mb-1">
+              Nationality
+            </label>
+            <input
+              id={`${baseId}-b-nationality`}
+              type="text"
+              value={fighterBNationality}
+              onChange={(e) => setFighterBNationality(e.target.value)}
               placeholder="e.g. USA"
-              onChange={(v) => set("fighterBNationality", v)}
+              className={inputClass}
             />
           </div>
           <div>
-            <Label htmlFor="fighterBWeightClass">Weight Class</Label>
-            <Field
-              id="fighterBWeightClass"
-              value={formData.fighterBWeightClass}
-              error={touched.fighterBWeightClass ? errors.fighterBWeightClass : undefined}
+            <label htmlFor={`${baseId}-b-weight`} className="block text-sm text-gray-400 mb-1">
+              Weight Class
+            </label>
+            <input
+              id={`${baseId}-b-weight`}
+              type="text"
+              value={fighterBWeightClass}
+              onChange={(e) => setFighterBWeightClass(e.target.value)}
               placeholder="e.g. Heavyweight"
-              onChange={(v) => set("fighterBWeightClass", v)}
+              className={inputClass}
             />
           </div>
         </div>
       </fieldset>
 
-      {/* Scheduling & Oracle */}
-      <fieldset>
-        <legend className="text-base font-semibold text-white mb-3">Schedule & Oracle</legend>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <Label htmlFor="scheduledAt">Fight Date / Time</Label>
-            <Field
-              id="scheduledAt"
-              type="datetime-local"
-              value={formData.scheduledAt}
-              error={touched.scheduledAt ? errors.scheduledAt : undefined}
-              placeholder=""
-              onChange={(v) => set("scheduledAt", v)}
-            />
-            {formData.scheduledAt && formatUtcPreview(formData.scheduledAt) && (
-              <p className="mt-1 text-xs text-gray-400">
-                UTC:{" "}
-                <span className="font-mono text-gray-300">
-                  {formatUtcPreview(formData.scheduledAt)}
-                </span>
-              </p>
-            )}
-          </div>
-          <div>
-            <Label htmlFor="bettingEndsAt">Betting Closes At</Label>
-            <Field
-              id="bettingEndsAt"
-              type="datetime-local"
-              value={formData.bettingEndsAt}
-              error={touched.bettingEndsAt ? errors.bettingEndsAt : undefined}
-              placeholder=""
-              onChange={(v) => set("bettingEndsAt", v)}
-            />
-            {formData.bettingEndsAt && formatUtcPreview(formData.bettingEndsAt) && (
-              <p className="mt-1 text-xs text-gray-400">
-                UTC:{" "}
-                <span className="font-mono text-gray-300">
-                  {formatUtcPreview(formData.bettingEndsAt)}
-                </span>
-              </p>
-            )}
-          </div>
-          <div className="sm:col-span-2">
-            <Label htmlFor="oracleAddress">Oracle Address</Label>
-            <Field
-              id="oracleAddress"
-              value={formData.oracleAddress}
-              error={touched.oracleAddress ? errors.oracleAddress : undefined}
-              placeholder="G..."
-              onChange={(v) => set("oracleAddress", v)}
-            />
-          </div>
+      {/* ── Description (optional) ────────────────────────────────────────── */}
+      <div>
+        <div className="flex items-baseline justify-between mb-1">
+          <label htmlFor={`${baseId}-description`} className="block text-sm text-gray-400">
+            Description <span className="text-gray-500">(optional)</span>
+          </label>
+          <CharCount current={descLen} max={DESCRIPTION_MAX} id={descCountId} />
         </div>
-      </fieldset>
+        <textarea
+          id={`${baseId}-description`}
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          rows={3}
+          placeholder="Describe the fight context, event details, or any relevant background…"
+          className={`${inputClass} h-auto py-2 resize-y`}
+          aria-describedby={[descCountId, descError ? descErrorId : ''].filter(Boolean).join(' ') || undefined}
+          aria-invalid={descError ? true : undefined}
+        />
+        {descError && (
+          <p id={descErrorId} role="alert" className="mt-1 text-xs text-red-400">
+            {descError}
+          </p>
+        )}
+      </div>
 
+      {/* ── Schedule ──────────────────────────────────────────────────────── */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div>
+          <label htmlFor={`${baseId}-scheduled`} className="block text-sm text-gray-400 mb-1">
+            Fight Date / Time
+          </label>
+          <input
+            id={`${baseId}-scheduled`}
+            type="datetime-local"
+            value={scheduledAt}
+            onChange={(e) => setScheduledAt(e.target.value)}
+            className={inputClass}
+            aria-describedby={scheduledError ? scheduledErrorId : undefined}
+            aria-invalid={scheduledError ? true : undefined}
+          />
+          {scheduledError && (
+            <p id={scheduledErrorId} role="alert" className="mt-1 text-xs text-red-400">
+              {scheduledError}
+            </p>
+          )}
+          {utcPreviewScheduled && !scheduledError && (
+            <p className="mt-1 text-xs text-gray-500">
+              UTC: <span className="text-gray-400">{utcPreviewScheduled}</span>
+            </p>
+          )}
+        </div>
+
+        <div>
+          <label htmlFor={`${baseId}-betting-closes`} className="block text-sm text-gray-400 mb-1">
+            Betting Closes At
+          </label>
+          <input
+            id={`${baseId}-betting-closes`}
+            type="datetime-local"
+            value={bettingEndsAt}
+            onChange={(e) => setBettingEndsAt(e.target.value)}
+            className={inputClass}
+            aria-describedby={bettingError ? bettingErrorId : undefined}
+            aria-invalid={bettingError ? true : undefined}
+          />
+          {bettingError && (
+            <p id={bettingErrorId} role="alert" className="mt-1 text-xs text-red-400">
+              {bettingError}
+            </p>
+          )}
+          {utcPreviewBetting && !bettingError && (
+            <p className="mt-1 text-xs text-gray-500">
+              UTC: <span className="text-gray-400">{utcPreviewBetting}</span>
+            </p>
+          )}
+        </div>
+      </div>
+
+      {/* ── Oracle ────────────────────────────────────────────────────────── */}
+      <div>
+        <label htmlFor={`${baseId}-oracle`} className="block text-sm text-gray-400 mb-1">
+          Oracle Address
+        </label>
+        <input
+          id={`${baseId}-oracle`}
+          type="text"
+          value={oracleAddress}
+          onChange={(e) => setOracleAddress(e.target.value)}
+          placeholder="G..."
+          className={`${inputClass} font-mono`}
+          aria-describedby={oracleError ? oracleErrorId : undefined}
+          aria-invalid={oracleError ? true : undefined}
+        />
+        {oracleError && (
+          <p id={oracleErrorId} role="alert" className="mt-1 text-xs text-red-400">
+            {oracleError}
+          </p>
+        )}
+      </div>
+
+      {/* ── Submit ────────────────────────────────────────────────────────── */}
       <button
         type="submit"
-        disabled={submitting || !isValid || pendingDraft?.kind === "conflict"}
-        className={`w-full ${btnPrimary}`}
+        disabled={!isFormValid}
+        className="w-full h-11 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-black font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900"
       >
-        Review market
+        Create Market
       </button>
     </form>
   );
-}
+};

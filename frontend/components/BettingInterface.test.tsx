@@ -8,6 +8,9 @@ import { useToast } from "@/hooks/useToast";
 
 jest.mock("@/hooks/usePlaceBet");
 jest.mock("@/hooks/useToast");
+jest.mock("@/hooks/useMarketBets", () => ({
+  useMarketBets: () => ({ pendingIndexing: [], trackPendingBet: jest.fn() }),
+}));
 
 const buildMarket = (status: MarketStatus): Market => ({
   id: "market-123",
