@@ -40,7 +40,7 @@ export function useBet(market: Market): UseBetResult {
   const [amount, setAmount] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { lastTxStatus, setTxStatus, walletAddress } = useAppStore();
+  const { lastTxStatus, setTxStatus, walletAddress, network } = useAppStore();
 
   const estimatedPayout = useMemo(() => {
     if (!side) return null;
@@ -54,18 +54,18 @@ export function useBet(market: Market): UseBetResult {
     if (!xlm || xlm <= 0) return;
     setError(null);
     setIsSubmitting(true);
-    setTxStatus({ hash: null, status: 'pending', error: null });
+    setTxStatus({ hash: null, status: 'pending', error: null, walletAddress, network });
     try {
       const hash = await submitBet(market.market_id, side, xlm);
-      setTxStatus({ hash, status: 'success', error: null });
+      setTxStatus({ hash, status: 'success', error: null, walletAddress, network });
     } catch (e: any) {
       const msg = e?.message ?? 'Transaction failed';
       setError(msg);
-      setTxStatus({ hash: null, status: 'error', error: msg });
+      setTxStatus({ hash: null, status: 'error', error: msg, walletAddress, network });
     } finally {
       setIsSubmitting(false);
     }
-  }, [side, amount, market, walletAddress, setTxStatus]);
+  }, [side, amount, market, walletAddress, network, setTxStatus]);
 
   const reset = useCallback(() => {
     setSide(null);

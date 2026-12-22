@@ -26,6 +26,111 @@ const NETWORK_PASSPHRASE =
   NETWORK === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
 
 const LS_KEY = 'boxmeout_wallet_address';
+const PENDING_TX_KEY_PREFIX = 'boxmeout_pending_tx';
+const PENDING_TX_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const PENDING_TX_CHANGED_EVENT = 'boxmeout:pending-tx-changed';
+
+export type StellarNetwork = 'testnet' | 'mainnet';
+
+export interface PendingTransaction {
+  hash: string;
+  expiresAt: number;
+}
+
+function pendingTransactionKey(walletAddress: string, network: StellarNetwork): string {
+  return `${PENDING_TX_KEY_PREFIX}:${network}:${walletAddress}`;
+}
+
+export function getPendingTransaction(
+  walletAddress: string,
+  network: StellarNetwork,
+): PendingTransaction | null {
+  if (typeof window === 'undefined' || !walletAddress) return null;
+
+  const key = pendingTransactionKey(walletAddress, network);
+  try {
+    const stored = window.localStorage.getItem(key);
+    if (!stored) return null;
+
+    const entry: unknown = JSON.parse(stored);
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      !('hash' in entry) ||
+      typeof entry.hash !== 'string' ||
+      entry.hash.length === 0 ||
+      !('expiresAt' in entry) ||
+      typeof entry.expiresAt !== 'number'
+    ) {
+      window.localStorage.removeItem(key);
+      return null;
+    }
+
+    if (entry.expiresAt <= Date.now()) {
+      window.localStorage.removeItem(key);
+      return null;
+    }
+
+    return { hash: entry.hash, expiresAt: entry.expiresAt };
+  } catch (error) {
+    console.warn('Unable to read pending transaction tracking data', error);
+    return null;
+  }
+}
+
+export function savePendingTransaction(
+  hash: string,
+  walletAddress: string,
+  network: StellarNetwork,
+): void {
+  if (typeof window === 'undefined' || !walletAddress) return;
+
+  try {
+    const entry: PendingTransaction = {
+      hash,
+      expiresAt: Date.now() + PENDING_TX_MAX_AGE_MS,
+    };
+    window.localStorage.setItem(
+      pendingTransactionKey(walletAddress, network),
+      JSON.stringify(entry),
+    );
+    window.dispatchEvent(new Event(PENDING_TX_CHANGED_EVENT));
+  } catch (error) {
+    console.warn('Unable to save pending transaction tracking data', error);
+  }
+}
+
+export function clearPendingTransaction(
+  walletAddress: string,
+  network: StellarNetwork,
+  hash?: string,
+): void {
+  if (typeof window === 'undefined' || !walletAddress) return;
+
+  const key = pendingTransactionKey(walletAddress, network);
+  try {
+    if (hash) {
+      const current = getPendingTransaction(walletAddress, network);
+      if (current?.hash !== hash) return;
+    }
+    window.localStorage.removeItem(key);
+    window.dispatchEvent(new Event(PENDING_TX_CHANGED_EVENT));
+  } catch (error) {
+    console.warn('Unable to clear pending transaction tracking data', error);
+  }
+}
+
+export async function getTransactionStatus(
+  hash: string,
+  network: StellarNetwork,
+): Promise<'SUCCESS' | 'FAILED' | 'NOT_FOUND'> {
+  const rpcUrl =
+    network === 'mainnet'
+      ? 'https://soroban-rpc.stellar.org'
+      : 'https://soroban-testnet.stellar.org';
+  const result = await new SorobanRpc.Server(rpcUrl).getTransaction(hash);
+  return result.status;
+}
 
 // ─── Custom Errors ───────────────────────────────────────────────────────────
 
@@ -97,6 +202,8 @@ async function buildAndSubmit(
     );
   }
 
+  savePendingTransaction(submitRes.hash, address, NETWORK as StellarNetwork);
+
   // Poll for transaction confirmation (max 30 seconds = 20 polls * 1.5s)
   let getRes = await server.getTransaction(submitRes.hash);
   for (let i = 0; i < 20 && getRes.status === 'NOT_FOUND'; i++) {
@@ -104,13 +211,19 @@ async function buildAndSubmit(
     getRes = await server.getTransaction(submitRes.hash);
   }
 
-  if (getRes.status !== 'SUCCESS') {
+  if (getRes.status === 'FAILED') {
+    clearPendingTransaction(address, NETWORK as StellarNetwork, submitRes.hash);
     throw new TxSubmissionError(
       `Transaction failed with status: ${getRes.status}`,
       getRes,
     );
   }
 
+  if (getRes.status !== 'SUCCESS') {
+    throw new TxSubmissionError('Transaction confirmation is still pending', getRes);
+  }
+
+  clearPendingTransaction(address, NETWORK as StellarNetwork, submitRes.hash);
   return submitRes.hash;
 }
 
@@ -310,7 +423,8 @@ export function stroopsToXlm(stroops: bigint | string): number {
 export function stellarExplorerUrl(
   type: 'tx' | 'account' | 'contract',
   id: string,
+  activeNetwork: StellarNetwork = NETWORK === 'mainnet' ? 'mainnet' : 'testnet',
 ): string {
-  const network = NETWORK === 'mainnet' ? 'public' : 'testnet';
-  return `https://stellar.expert/explorer/${network}/${type}/${id}`;
+  const explorerNetwork = activeNetwork === 'mainnet' ? 'public' : 'testnet';
+  return `https://stellar.expert/explorer/${explorerNetwork}/${type}/${id}`;
 }

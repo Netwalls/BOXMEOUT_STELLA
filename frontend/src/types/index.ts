@@ -80,6 +80,8 @@ export interface TxStatus {
   hash: string | null;
   status: 'idle' | 'pending' | 'success' | 'error';
   error: string | null;
+  walletAddress?: string;
+  network?: 'testnet' | 'mainnet';
 }
 
 // ─── Governance ──────────────────────────────────────────────────────────────
