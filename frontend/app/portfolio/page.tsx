@@ -10,6 +10,7 @@ import { useClaimWinnings } from "@/hooks/useClaimWinnings";
 import { useClaimRefund } from "@/hooks/useClaimRefund";
 import { useToast } from "@/components/ToastProvider";
 import { ActivityFeed } from "@/components/ActivityFeed";
+import { PortfolioTotals } from "@/components/PortfolioTotals";
 import { useUserBets } from "@/hooks/useUserBets";
 import type { Bet, Market } from "@/lib/api";
 

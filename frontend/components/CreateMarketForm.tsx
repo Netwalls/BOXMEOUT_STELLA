@@ -12,8 +12,8 @@ export const DESCRIPTION_MAX = 280;
 
 // ─── Storage ──────────────────────────────────────────────────────────────────
 
-// Issue #1526: Persist form draft
-const STORAGE_KEY = 'createMarketDraft';
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { isValidStellarPublicKey } from "@/lib/strkey";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -221,6 +221,113 @@ export const CreateMarketForm = ({ onSubmit }: CreateMarketFormProps = {}) => {
     } catch {
       // Private mode / quota errors — harmless
     }
+  }
+
+  if (!data.oracleAddress.trim()) {
+    errors.oracleAddress = "Required";
+  } else {
+    const trimmed = data.oracleAddress.trim();
+    if (!isValidStellarPublicKey(trimmed)) {
+      errors.oracleAddress = "Must be a valid G... Stellar address";
+    }
+  }
+
+  return errors;
+}
+
+function hasErrors(errors: FormErrors): boolean {
+  return Object.keys(errors).length > 0;
+}
+
+// ─── Presentational helpers ───────────────────────────────────────────────────
+
+function Label({ htmlFor, children }: { htmlFor: string; children: string }) {
+  return (
+    <label
+      htmlFor={htmlFor}
+      className="block text-xs font-semibold text-gray-400 uppercase tracking-wider mb-1"
+    >
+      {children}
+    </label>
+  );
+}
+
+function Field({
+  id,
+  value,
+  error,
+  placeholder,
+  type = "text",
+  onChange,
+}: {
+  id: string;
+  value: string;
+  error?: string;
+  placeholder: string;
+  type?: string;
+  onChange: (v: string) => void;
+}) {
+  return (
+    <div>
+      <input
+        id={id}
+        type={type}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        className={`w-full rounded-md border bg-gray-900 px-3 py-2 text-sm text-white placeholder-gray-500 ${
+          error ? "border-red-500" : "border-gray-700"
+        }`}
+      />
+      {error && <p className="mt-1 text-xs text-red-400">{error}</p>}
+    </div>
+  );
+}
+
+const btnPrimary =
+  "rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-black hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300";
+const btnSecondary =
+  "rounded-lg border border-gray-600 px-4 py-2 text-sm font-semibold text-gray-200 hover:border-gray-400 hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400";
+
+function fightLabel(d: CreateMarketFormData): string {
+  const a = d.fighterAName.trim() || "Unnamed";
+  const b = d.fighterBName.trim() || "Unnamed";
+  return `${a} vs ${b}`;
+}
+
+// ─── Component ────────────────────────────────────────────────────────────────
+
+type PendingDraft = { data: CreateMarketFormData; kind: "offer" | "conflict" };
+
+export function CreateMarketForm({ onSubmit, draftKey = null }: CreateMarketFormProps): JSX.Element {
+  const storageKey = draftStorageKey(draftKey);
+  const [formData, setFormData] = useState<CreateMarketFormData>(INITIAL);
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const [submitting, setSubmitting] = useState(false);
+  /** True once the user edits; reset when a draft is loaded or chosen. */
+  const [dirty, setDirty] = useState(false);
+  const [pendingDraft, setPendingDraft] = useState<PendingDraft | null>(null);
+  const [step, setStep] = useState<"edit" | "review">("edit");
+  /** Snapshot the user reviewed; cleared as soon as the form differs from it. */
+  const [reviewed, setReviewed] = useState<CreateMarketFormData | null>(null);
+  const [reviewInvalidated, setReviewInvalidated] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const conflictTitleId = useId();
+  const conflictDescId = useId();
+  const reviewHeadingRef = useRef<HTMLHeadingElement>(null);
+  const keepButtonRef = useRef<HTMLButtonElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const formDataRef = useRef(formData);
+  formDataRef.current = formData;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+
+  const errors = validate(formData);
+  const isValid = !hasErrors(errors);
+
+  const focusFirstField = useCallback(() => {
+    document.getElementById("fighterAName")?.focus();
   }, []);
 
   useEffect(() => {

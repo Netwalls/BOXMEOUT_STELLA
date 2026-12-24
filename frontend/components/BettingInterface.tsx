@@ -245,6 +245,8 @@ function BetFormBody({
         </div>
       </div>
 
+      <PoolSharePreview market={market} poolShares={poolShares} />
+
       <button
         type="button"
         onClick={onSubmit}
@@ -343,6 +345,10 @@ export function BettingInterface({ market, onBetPlaced }: BettingInterfaceProps)
     const payout = stake * 2 - protocolFee;
     return { stake, protocolFee, networkFee, total, payout };
   }, [debouncedAmount]);
+
+  // Reuses the same debounced stake as the fee preview above.
+  const pools = useMemo(() => readPools(market), [market]);
+  const poolShares = usePoolShareEstimate(pools, side, toStroops(debouncedAmount));
 
   const handleSubmit = useCallback(async () => {
     if (!side || !amount || allDisabled) return;

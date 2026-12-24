@@ -41,7 +41,8 @@ export interface UsePayoutEstimateResult {
 export function usePayoutEstimate(
   market_id: string,
   side: BetSide | null,
-  amount: bigint | null
+  amount: bigint | null,
+  pools: MarketPools | null = null
 ): UsePayoutEstimateResult {
   const [estimate, setEstimate] = useState<bigint | null>(null);
   const [isLoading, setIsLoading] = useState(false);
